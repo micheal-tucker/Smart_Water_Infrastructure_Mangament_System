@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
 # ------------------------------ Domain model ------------------------------
 def normalize_device_status(value: str) -> str:
     state = str(value or "").strip().upper()
-    aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "LOW": "LOW", "LOW_WATER": "LOW",
+    aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "FULL": "NORMAL", "LOW": "LOW", "LOW_WATER": "LOW",
                "WARNING": "LOW", "CRITICAL": "CRITICAL", "EMPTY": "CRITICAL",
                "ERROR": "SENSOR_ERROR", "FAULT": "SENSOR_ERROR",
                "OFFLINE": "SENSOR_ERROR", "SENSOR_ERROR": "SENSOR_ERROR"}
