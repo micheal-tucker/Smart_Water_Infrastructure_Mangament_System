@@ -88,6 +88,15 @@ def validate_tank_volume(capacity: object, level: object) -> tuple[float, float]
     return capacity_value, level_value
 
 
+def resolve_demo_mode(requested_mode: str, database_configured: bool) -> bool:
+    mode=requested_mode.strip().casefold()
+    if mode not in {"", "demo", "production"}:
+        raise ValueError("SWIMS_MODE must be 'demo' or 'production'.")
+    if mode=="production" and not database_configured:
+        raise ValueError("SWIMS_MODE=production requires PostgreSQL connection settings.")
+    return mode=="demo" or (not mode and not database_configured)
+
+
 def parse_telemetry_line(raw: bytes | str) -> dict:
     """Extract and validate telemetry even when the board prefixes startup text."""
     text = raw.decode("utf-8-sig", errors="ignore") if isinstance(raw, bytes) else str(raw)
@@ -1676,9 +1685,14 @@ def load_local_environment(path: Optional[Path] = None) -> None:
 def main() -> int:
     app=QApplication(sys.argv); app.setApplicationName("SWIMS"); app.setStyle("Fusion"); app.setStyleSheet(APP_STYLE)
     load_local_environment()
+    requested_mode=os.environ.get("SWIMS_MODE","").strip()
+    if requested_mode.casefold() not in {"", "demo", "production"}:
+        QMessageBox.critical(None,"Invalid application mode","SWIMS_MODE must be 'demo' or 'production'."); return 1
     dsn=os.environ.get("SWIMS_DATABASE_URL","").strip()
     db_keys=("DB_HOST","DB_PORT","DB_NAME","DB_USER")
-    if dsn:
+    if requested_mode.casefold()=="demo":
+        database_config: str | dict[str, object] = ""
+    elif dsn:
         database_config: str | dict[str, object] = dsn
     elif any(os.environ.get(key,"").strip() for key in (*db_keys,"DB_PASSWORD")):
         missing=[key for key in db_keys if not os.environ.get(key,"").strip()]
@@ -1692,7 +1706,9 @@ def main() -> int:
             QMessageBox.critical(None,"Invalid database settings","DB_PORT in .env must be a number."); return 1
     else:
         database_config = ""
-    demo=not bool(database_config)
+    try: demo=resolve_demo_mode(requested_mode,bool(database_config))
+    except ValueError as exc:
+        QMessageBox.critical(None,"Production database required",str(exc)); return 1
     try: repo=PostgresRepository(database_config) if not demo else DemoRepository()
     except Exception as exc:
         QMessageBox.critical(None,"Database connection failed",f"SWIMS could not connect to the configured PostgreSQL schema.\n\n{exc}\n\nCheck DB_* values in .env and confirm the database is available."); return 1

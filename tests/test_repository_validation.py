@@ -21,6 +21,20 @@ class RepositoryValidationTests(unittest.TestCase):
 
         self.assertEqual(repository.tanks()[0].capacity, 25000)
 
+    def test_production_mode_requires_database_configuration(self):
+        self.assertFalse(main.resolve_demo_mode("production", True))
+        with self.assertRaisesRegex(ValueError, "requires PostgreSQL"):
+            main.resolve_demo_mode("production", False)
+
+    def test_demo_mode_is_explicit_and_legacy_default_is_preserved(self):
+        self.assertTrue(main.resolve_demo_mode("demo", False))
+        self.assertFalse(main.resolve_demo_mode("", True))
+        self.assertTrue(main.resolve_demo_mode("", False))
+
+    def test_unknown_application_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "SWIMS_MODE"):
+            main.resolve_demo_mode("test", True)
+
 
 if __name__ == "__main__":
     unittest.main()

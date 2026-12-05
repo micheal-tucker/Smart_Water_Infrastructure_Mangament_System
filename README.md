@@ -39,6 +39,8 @@ py main.py
 
 If no database settings are found, the app starts with **DEMO DATA**. Changes in demo mode are kept in memory and are lost when the application closes.
 
+For deployments, set `SWIMS_MODE=production` so SWIMS refuses to start if PostgreSQL settings are missing. Set `SWIMS_MODE=demo` to explicitly use the in-memory sample repository. If `SWIMS_MODE` is blank or unset, the existing behavior remains: configured PostgreSQL is used, otherwise SWIMS starts in demo mode.
+
 ## PostgreSQL configuration
 
 1. Create a PostgreSQL database, such as `swims`.
