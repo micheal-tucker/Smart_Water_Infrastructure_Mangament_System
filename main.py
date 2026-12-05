@@ -1145,21 +1145,22 @@ class DashboardPage(QWidget):
         maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity")); self.maintenance_list=QVBoxLayout(); ml.addLayout(self.maintenance_list)
         bottom.addWidget(maintenance,2); root.addLayout(bottom,1); self.refresh()
 
-    def refresh(self):
+    def refresh(self, include_non_telemetry=True):
         tanks, alerts, communities = self.repo.tanks(), self.repo.alerts(), self.repo.communities()
-        self.usage_chart.set_hourly_values(self.repo.hourly_usage_today())
-        while self.maintenance_list.count():
-            item=self.maintenance_list.takeAt(0); widget=item.widget()
-            if widget: widget.deleteLater()
-        maintenance_records=self.repo.records("maintenance")[:2]
-        if not maintenance_records:
-            self.maintenance_list.addWidget(label("No maintenance records","muted"))
-        for _, fields in maintenance_records:
-            kind,equipment,_,status,stamp,*_=fields
-            row=QHBoxLayout(); icon=label("⚙"); icon.setStyleSheet("font-size:19px;color:#1687D9;"); row.addWidget(icon)
-            details=QVBoxLayout(); details.addWidget(label(f"{kind} · {equipment}")); details.addWidget(label(stamp,"muted")); row.addLayout(details,1)
-            state=label(status); state.setStyleSheet("color:#14835F;background:#E5F6EF;padding:5px 8px;border-radius:8px;font-size:10px;")
-            row.addWidget(state); self.maintenance_list.addLayout(row)
+        if include_non_telemetry:
+            self.usage_chart.set_hourly_values(self.repo.hourly_usage_today())
+            while self.maintenance_list.count():
+                item=self.maintenance_list.takeAt(0); widget=item.widget()
+                if widget: widget.deleteLater()
+            maintenance_records=self.repo.records("maintenance")[:2]
+            if not maintenance_records:
+                self.maintenance_list.addWidget(label("No maintenance records","muted"))
+            for _, fields in maintenance_records:
+                kind,equipment,_,status,stamp,*_=fields
+                row=QHBoxLayout(); icon=label("⚙"); icon.setStyleSheet("font-size:19px;color:#1687D9;"); row.addWidget(icon)
+                details=QVBoxLayout(); details.addWidget(label(f"{kind} · {equipment}")); details.addWidget(label(stamp,"muted")); row.addLayout(details,1)
+                state=label(status); state.setStyleSheet("color:#14835F;background:#E5F6EF;padding:5px 8px;border-radius:8px;font-size:10px;")
+                row.addWidget(state); self.maintenance_list.addLayout(row)
         self.level_chart.set_tanks(tanks)
         counts=[sum(t.health==status for t in tanks) for status in ("Normal","Warning","Critical")]
         for target,color,count in zip(self.level_legend,("Healthy","Needs attention","Critical"),counts): target.setText(f"{color} · {count}")
@@ -1621,7 +1622,7 @@ class SwimsWindow(QMainWindow):
                 self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
                 self._device_save_errors.pop(device_id,None)
                 self.dashboard.update_live_telemetry(payload)
-                self.dashboard.refresh(); self.alerts.refresh()
+                self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
                 self.update_alert_badge()
                 sensors=self.page_map.get("Sensors")
                 if isinstance(sensors,GenericPage): sensors.refresh()

@@ -43,6 +43,29 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         self.assertEqual(page.maintenance_list.count(), 2)
 
+    def test_telemetry_refresh_skips_unrelated_dashboard_queries(self):
+        repository = main.DemoRepository()
+        calls = {"usage": 0, "maintenance": 0}
+        original_usage = repository.hourly_usage_today
+        original_records = repository.records
+
+        def usage():
+            calls["usage"] += 1
+            return original_usage()
+
+        def records(category):
+            if category == "maintenance":
+                calls["maintenance"] += 1
+            return original_records(category)
+
+        repository.hourly_usage_today = usage
+        repository.records = records
+        page = main.DashboardPage(repository, "Test operator")
+        before = calls.copy()
+        page.refresh(include_non_telemetry=False)
+
+        self.assertEqual(calls, before)
+
     def test_empty_alert_state_and_active_alert_count(self):
         repository = main.DemoRepository()
         repository._alerts = []
