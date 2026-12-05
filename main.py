@@ -1639,6 +1639,8 @@ class SwimsWindow(QMainWindow):
                 self._device_save_errors.pop(device_id,None)
                 self.dashboard.update_live_telemetry(payload)
                 self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
+                if self.page_stack.currentWidget() is self.tanks:
+                    self.tanks.refresh()
                 self.update_alert_badge()
                 sensors=self.page_map.get("Sensors")
                 if isinstance(sensors,GenericPage): sensors.refresh()

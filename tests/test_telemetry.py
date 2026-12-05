@@ -1,10 +1,16 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import main
+from PyQt6.QtWidgets import QApplication
 
 
 class TelemetryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
     def test_parser_accepts_json_after_device_startup_text(self):
         payload = {"deviceId": "SEN-UL-001", "status": "FULL", "distanceCm": 42.5,
                    "levelPercentage": 75, "validSamples": 5}
@@ -49,6 +55,20 @@ class TelemetryTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "not registered"):
             repository.apply_telemetry("unknown-device", 20, 50, "NORMAL")
+
+    def test_successful_telemetry_refreshes_visible_tank_page(self):
+        repository = main.DemoRepository()
+        with patch.object(main.SerialWorker, "start", lambda self: None):
+            window = main.SwimsWindow(repository, True, "Test operator")
+        try:
+            window.navigate("Tank management")
+            window.handle_telemetry({"deviceId": "SEN-UL-001", "distanceCm": 42.5,
+                                     "levelPercentage": 40, "status": "NORMAL"})
+
+            level_cell = window.tanks.table.cellWidget(0, 1)
+            self.assertEqual(level_cell.layout().itemAt(0).widget().text(), "40%")
+        finally:
+            window.close()
 
 
 if __name__ == "__main__":
