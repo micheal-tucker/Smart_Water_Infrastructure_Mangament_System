@@ -50,7 +50,7 @@ SWIMS reads `.env` automatically. Environment variables already set in the shell
 
 `.env` is excluded from Git. Do not commit database passwords, connection URLs containing passwords, or production credentials.
 
-SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. SWIMS does not create or modify database tables or columns; any schema migration must be reviewed and applied separately.
+SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. SWIMS does not create or modify database tables or columns; any schema migration must be reviewed and applied separately. The verified table columns and relationships are documented in [the database schema map](docs/database-schema.md).
 
 ## ESP32 serial connection
 
@@ -98,7 +98,7 @@ LICENSE          MIT license for this project
 
 ## Current scope
 
-SWIMS receives live ESP32 telemetry over USB serial and stores readings when PostgreSQL is configured. Dashboard usage charts are illustrative. Production use would need secure user authentication, authorization, and audit logging.
+SWIMS currently receives ESP32 telemetry over USB serial and stores readings when PostgreSQL is configured. The dashboard usage graph groups recorded `USAGE` transactions for the current database day and shows an empty state when there are no records. No Wi-Fi transport or ESP32 firmware is included in this repository. A Wi-Fi transport must wait until the device protocol and firmware are available for compatibility review. Production use would need secure user authentication, authorization, and audit logging.
 
 ## Contributing
 
