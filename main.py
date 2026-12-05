@@ -76,6 +76,18 @@ def active_alert_count(alerts: list[Alert]) -> int:
     return sum(not alert.resolved for alert in alerts)
 
 
+def validate_tank_volume(capacity: object, level: object) -> tuple[float, float]:
+    try:
+        capacity_value, level_value = float(capacity), float(level)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Capacity and water level must be valid numbers.") from exc
+    if not math.isfinite(capacity_value) or not math.isfinite(level_value):
+        raise ValueError("Capacity and water level must be finite numbers.")
+    if capacity_value <= 0 or not 0 <= level_value <= capacity_value:
+        raise ValueError("Capacity must be positive and water level must be within capacity.")
+    return capacity_value, level_value
+
+
 def parse_telemetry_line(raw: bytes | str) -> dict:
     """Extract and validate telemetry even when the board prefixes startup text."""
     text = raw.decode("utf-8-sig", errors="ignore") if isinstance(raw, bytes) else str(raw)
@@ -393,6 +405,7 @@ class DemoRepository(AssetRepository):
     def alerts(self) -> list[Alert]: return self._alerts
 
     def save_tank(self, tank: WaterTank) -> WaterTank:
+        tank._capacity,tank._level=validate_tank_volume(tank.capacity,tank.level)
         for i, old in enumerate(self._tanks):
             if old.asset_id == tank.asset_id:
                 self._tanks[i] = tank
@@ -613,6 +626,7 @@ class PostgresRepository(AssetRepository):
             return result
 
     def save_tank(self, tank: WaterTank) -> WaterTank:
+        capacity,level=validate_tank_volume(tank.capacity,tank.level)
         with self._db.cursor() as cur:
             cur.execute("SELECT community_id FROM communities WHERE community_name=%s", (tank.community,))
             row = cur.fetchone()
@@ -621,12 +635,12 @@ class PostgresRepository(AssetRepository):
             if tank.asset_id:
                 cur.execute("""UPDATE water_tanks SET tank_code=%s,community_id=%s,capacity_litres=%s,
                     current_level=%s,status=%s,installation_date=%s WHERE tank_id=%s""",
-                    (tank.name,community_id,tank.capacity,tank.level,tank.status,date.fromisoformat(tank.installed) if tank.installed else None,tank.asset_id))
+                    (tank.name,community_id,capacity,level,tank.status,date.fromisoformat(tank.installed) if tank.installed else None,tank.asset_id))
                 if cur.rowcount:
                     return tank
             cur.execute("""INSERT INTO water_tanks(tank_code,community_id,capacity_litres,current_level,status,installation_date)
                 VALUES(%s,%s,%s,%s,%s,%s) RETURNING tank_id""",
-                (tank.name,community_id,tank.capacity,tank.level,tank.status,date.fromisoformat(tank.installed) if tank.installed else None))
+                (tank.name,community_id,capacity,level,tank.status,date.fromisoformat(tank.installed) if tank.installed else None))
             tank._asset_id = cur.fetchone()[0]
         return tank
 
@@ -1039,8 +1053,7 @@ class TankDialog(QDialog):
     def value(self) -> WaterTank:
         code = self.code.text().strip()
         if not code: raise ValueError("Enter a tank code.")
-        capacity, level = float(self.capacity.text()), float(self.level.text())
-        if capacity <= 0 or not 0 <= level <= capacity: raise ValueError("Capacity must be positive and water level must be within capacity.")
+        capacity, level = validate_tank_volume(self.capacity.text(),self.level.text())
         installed=self.installed.text().strip()
         if installed: date.fromisoformat(installed)
         flow=self.current_tank.flow if self.current_tank else 0.0; valve=self.current_tank.valve if self.current_tank else "UNKNOWN"
