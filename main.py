@@ -84,7 +84,12 @@ class SerialWorker(QThread):
                         except (UnicodeDecodeError, json.JSONDecodeError):
                             continue  # Ignore ESP32 startup text and malformed lines.
             except Exception as exc:
-                self.connection_changed.emit(False, f"{self.port}: {exc}")
+                details = str(exc)
+                winerror = getattr(exc, "winerror", None)
+                if isinstance(exc, PermissionError) or winerror == 5 or "access is denied" in details.casefold():
+                    details = (f"{self.port} is busy or access is denied. Close SWIMS, Arduino Serial Monitor, "
+                               "or any other program using this port, then reconnect.")
+                self.connection_changed.emit(False, details)
                 for _ in range(20):
                     if self._stop_requested: break
                     time.sleep(0.1)
