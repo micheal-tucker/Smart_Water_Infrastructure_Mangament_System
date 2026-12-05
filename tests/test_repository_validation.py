@@ -42,6 +42,12 @@ class RepositoryValidationTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 main.validate_litres(value)
 
+    def test_postgres_connect_timeout_must_be_positive(self):
+        self.assertEqual(main.postgres_connect_timeout("7"), 7)
+        for value in ("0", "-1", "forever"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "positive integer"):
+                main.postgres_connect_timeout(value)
+
     def test_demo_transaction_save_rejects_invalid_volume_without_inserting(self):
         repository = main.DemoRepository()
         starting_count = len(repository.records("transactions"))

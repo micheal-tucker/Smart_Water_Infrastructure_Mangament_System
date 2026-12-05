@@ -99,6 +99,17 @@ def validate_litres(value: object) -> Decimal:
     return litres
 
 
+def postgres_connect_timeout(value: Optional[str] = None) -> int:
+    raw=os.environ.get("SWIMS_DB_CONNECT_TIMEOUT","5") if value is None else value
+    try:
+        timeout=int(raw)
+    except (TypeError,ValueError) as exc:
+        raise ValueError("SWIMS_DB_CONNECT_TIMEOUT must be a positive integer.") from exc
+    if timeout<1:
+        raise ValueError("SWIMS_DB_CONNECT_TIMEOUT must be a positive integer.")
+    return timeout
+
+
 def resolve_demo_mode(requested_mode: str, database_configured: bool) -> bool:
     mode=requested_mode.strip().casefold()
     if mode not in {"", "demo", "production"}:
@@ -551,7 +562,12 @@ class PostgresRepository(AssetRepository):
             import psycopg2
         except ImportError as exc:
             raise RuntimeError("Install dependencies with: pip install -r requirements.txt") from exc
-        self._db = psycopg2.connect(dsn) if isinstance(dsn,str) else psycopg2.connect(**dsn)
+        timeout=postgres_connect_timeout()
+        if isinstance(dsn,str):
+            self._db=psycopg2.connect(dsn,connect_timeout=timeout)
+        else:
+            parameters=dict(dsn); parameters.setdefault("connect_timeout",timeout)
+            self._db=psycopg2.connect(**parameters)
         self._db.autocommit = True
         self._validate_schema()
 

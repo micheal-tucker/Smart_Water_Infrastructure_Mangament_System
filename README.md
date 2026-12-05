@@ -50,6 +50,8 @@ For deployments, set `SWIMS_MODE=production` so SWIMS refuses to start if Postgr
 
 SWIMS reads `.env` automatically. Environment variables already set in the shell take precedence. Alternatively, configure `SWIMS_DATABASE_URL` with a PostgreSQL connection URL.
 
+`SWIMS_DB_CONNECT_TIMEOUT` limits how long startup waits for PostgreSQL to accept a connection (default: 5 seconds).
+
 `.env` is excluded from Git. Do not commit database passwords, connection URLs containing passwords, or production credentials.
 
 SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. SWIMS does not create or modify database tables or columns; any schema migration must be reviewed and applied separately. The verified table columns and relationships are documented in [the database schema map](docs/database-schema.md).
