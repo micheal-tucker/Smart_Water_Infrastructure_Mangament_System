@@ -811,7 +811,7 @@ class PostgresRepository(AssetRepository):
     def level_history(self, limit=120):
         with self._db.cursor() as cur:
             cur.execute("""SELECT r.reading_time,r.reading_value FROM sensor_readings r
-                JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%' 
+                JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%%'
                 ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s""", (max(0, int(limit)),))
             return list(reversed(cur.fetchall()))
 
