@@ -694,7 +694,10 @@ class PostgresRepository(AssetRepository):
         try:
             with self._db.cursor() as cur:
                 if category=="sensors":
-                    cur.execute("DELETE FROM sensor_readings WHERE sensor_id=%s",(record_id,)); cur.execute("DELETE FROM sensors WHERE sensor_id=%s",(record_id,))
+                    cur.execute("SELECT EXISTS(SELECT 1 FROM sensor_readings WHERE sensor_id=%s)",(record_id,))
+                    if cur.fetchone()[0]:
+                        raise ValueError("This sensor has historical readings. Keep the sensor record to preserve its history.")
+                    cur.execute("DELETE FROM sensors WHERE sensor_id=%s",(record_id,))
                 elif category=="equipment":
                     cur.execute("SELECT COUNT(*) FROM maintenance WHERE equipment_id=%s",(record_id,))
                     if cur.fetchone()[0]: raise ValueError("This equipment has maintenance history. Delete or reassign those tasks first.")
