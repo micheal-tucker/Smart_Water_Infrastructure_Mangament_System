@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 
 import main
 
@@ -34,6 +35,22 @@ class RepositoryValidationTests(unittest.TestCase):
     def test_unknown_application_mode_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "SWIMS_MODE"):
             main.resolve_demo_mode("test", True)
+
+    def test_transaction_litres_are_finite_and_non_negative(self):
+        self.assertEqual(main.validate_litres("12.500"), Decimal("12.500"))
+        for value in ("-1", "NaN", "Infinity", "not a number"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                main.validate_litres(value)
+
+    def test_demo_transaction_save_rejects_invalid_volume_without_inserting(self):
+        repository = main.DemoRepository()
+        starting_count = len(repository.records("transactions"))
+
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            repository.save_record("transactions", 0,
+                                   ["TNK-001", "USAGE", "-2", "2026-12-05 10:00", ""])
+
+        self.assertEqual(len(repository.records("transactions")), starting_count)
 
 
 if __name__ == "__main__":

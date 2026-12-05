@@ -19,6 +19,7 @@ from xml.sax.saxutils import escape
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QSize, QThread, QTimer, pyqtSignal
@@ -86,6 +87,16 @@ def validate_tank_volume(capacity: object, level: object) -> tuple[float, float]
     if capacity_value <= 0 or not 0 <= level_value <= capacity_value:
         raise ValueError("Capacity must be positive and water level must be within capacity.")
     return capacity_value, level_value
+
+
+def validate_litres(value: object) -> Decimal:
+    try:
+        litres=Decimal(str(value).strip())
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Transaction volume must be a valid number of litres.") from exc
+    if not litres.is_finite() or litres < 0:
+        raise ValueError("Transaction volume must be finite and non-negative.")
+    return litres
 
 
 def resolve_demo_mode(requested_mode: str, database_configured: bool) -> bool:
@@ -464,6 +475,9 @@ class DemoRepository(AssetRepository):
         return [(record_id, list(fields)) for record_id, fields in self._records.get(category, [])]
 
     def save_record(self, category: str, record_id: int, fields: list[str]) -> int:
+        if category=="transactions":
+            if len(fields)<3: raise ValueError("Transaction volume is required.")
+            fields=list(fields); fields[2]=str(validate_litres(fields[2]))
         rows = self._records.setdefault(category, [])
         for index, (current_id, _) in enumerate(rows):
             if current_id == record_id:
@@ -765,7 +779,7 @@ class PostgresRepository(AssetRepository):
                 if owns_transaction: self._db.autocommit=True
         with self._db.cursor() as cur:
             if category=="transactions":
-                tank_code,kind,litres,stamp,level_after=fields; target=tank_id(cur,tank_code)
+                tank_code,kind,litres,stamp,level_after=fields; target=tank_id(cur,tank_code); litres=validate_litres(litres)
                 if record_id:
                     cur.execute("UPDATE water_transactions SET tank_id=%s,transaction_type=%s,litres=%s,transaction_date=%s,level_after=%s WHERE transaction_id=%s",
                                 (target,kind,litres,datetime.fromisoformat(stamp),level_after or None,record_id))
