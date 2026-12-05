@@ -475,20 +475,17 @@ class PostgresRepository(AssetRepository):
                 "communities":{"community_id","community_name","household_count","location"},
                 "water_tanks":{"tank_id","community_id","tank_code","capacity_litres","current_level","installation_date","status"},
                 "sensors":{"sensor_id","tank_id","sensor_code","sensor_type","status"},
-                "sensor_readings":{"reading_id","sensor_id","reading_value","reading_unit","reading_time"},
+                "sensor_readings":{"reading_id","sensor_id","reading_value","reading_unit","reading_time","status"},
                 "valves":{"valve_id","tank_id","valve_code","valve_status","installation_date"},
                 "water_transactions":{"transaction_id","tank_id","transaction_type","litres","transaction_date","level_after"},
                 "equipment":{"equipment_id","tank_id","equipment_name","equipment_type","installation_date","status"},
-                "maintenance":{"maintenance_id","technician_id","equipment_id","maintenance_type","maintenance_date","notes"},
+                "maintenance":{"maintenance_id","technician_id","equipment_id","maintenance_type","maintenance_date","notes","status"},
                 "technicians":{"technician_id","first_name","last_name","phone_number","email","specialisation"},
                 "alerts":{"alert_id","tank_id","alert_type","alert_message","alert_date","resolved"},
             }
             missing=[f"{table}.{column}" for table,columns in required.items() for column in columns if column not in available.get(table,set())]
             if missing:
                 raise RuntimeError("The configured database does not match the SWIMS schema. Missing: " + ", ".join(missing))
-            self._sensor_reading_has_status = "status" in available.get("sensor_readings", set())
-            # The brief tracks task status; the restored maintenance table did not include it.
-            cur.execute("ALTER TABLE maintenance ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'Scheduled'")
 
     def tanks(self) -> list[WaterTank]:
         with self._db.cursor() as cur:
@@ -747,12 +744,8 @@ class PostgresRepository(AssetRepository):
                                 (tank_level, tank_status, tank_id))
                     measurements = [(distance, "cm"), (percentage, "%")]
                     for value, unit in measurements:
-                        if self._sensor_reading_has_status:
-                            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
-                                         (sensor_id, value, unit, new_sensor_status))
-                        else:
-                            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time) VALUES(%s,%s,%s,NOW())",
-                                         (sensor_id, value, unit))
+                        cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
+                                    (sensor_id, value, unit, new_sensor_status))
                 if state != previous:
                     cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND resolved=FALSE AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')", (tank_id,))
                     if state != "NORMAL":

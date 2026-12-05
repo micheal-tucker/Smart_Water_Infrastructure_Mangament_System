@@ -50,7 +50,7 @@ SWIMS reads `.env` automatically. Environment variables already set in the shell
 
 `.env` is excluded from Git. Do not commit database passwords, connection URLs containing passwords, or production credentials.
 
-SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. If the `maintenance.status` column is missing, the app adds it for the assignment's maintenance workflow.
+SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. SWIMS does not create or modify database tables or columns; any schema migration must be reviewed and applied separately.
 
 ## ESP32 serial connection
 
