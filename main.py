@@ -537,24 +537,25 @@ class PostgresRepository(AssetRepository):
         return tank
 
     def delete_tank(self, tank_id: int) -> None:
-        owns_transaction=self._db.autocommit
-        if owns_transaction: self._db.autocommit=False
-        try:
-            with self._db.cursor() as cur:
-                cur.execute("DELETE FROM maintenance WHERE equipment_id IN (SELECT equipment_id FROM equipment WHERE tank_id=%s)",(tank_id,))
-                cur.execute("DELETE FROM equipment WHERE tank_id=%s",(tank_id,))
-                cur.execute("DELETE FROM sensor_readings WHERE sensor_id IN (SELECT sensor_id FROM sensors WHERE tank_id=%s)",(tank_id,))
-                cur.execute("DELETE FROM sensors WHERE tank_id=%s",(tank_id,))
-                cur.execute("DELETE FROM valves WHERE tank_id=%s",(tank_id,))
-                cur.execute("DELETE FROM water_transactions WHERE tank_id=%s",(tank_id,))
-                cur.execute("DELETE FROM alerts WHERE tank_id=%s",(tank_id,))
-                cur.execute("DELETE FROM water_tanks WHERE tank_id=%s",(tank_id,))
-            if owns_transaction: self._db.commit()
-        except Exception:
-            if owns_transaction: self._db.rollback()
-            raise
-        finally:
-            if owns_transaction: self._db.autocommit=True
+        references = {
+            "alerts": "SELECT EXISTS(SELECT 1 FROM alerts WHERE tank_id=%s)",
+            "equipment": "SELECT EXISTS(SELECT 1 FROM equipment WHERE tank_id=%s)",
+            "sensors": "SELECT EXISTS(SELECT 1 FROM sensors WHERE tank_id=%s)",
+            "valves": "SELECT EXISTS(SELECT 1 FROM valves WHERE tank_id=%s)",
+            "water transactions": "SELECT EXISTS(SELECT 1 FROM water_transactions WHERE tank_id=%s)",
+        }
+        with self._db.cursor() as cur:
+            linked = []
+            for name, query in references.items():
+                cur.execute(query, (tank_id,))
+                if cur.fetchone()[0]:
+                    linked.append(name)
+            if linked:
+                raise ValueError(
+                    "This tank has linked operational records (" + ", ".join(linked)
+                    + "). Tank deletion will not remove history. Reassign references or keep the tank."
+                )
+            cur.execute("DELETE FROM water_tanks WHERE tank_id=%s", (tank_id,))
 
     def save_community(self, community: Community) -> Community:
         with self._db.cursor() as cur:
@@ -1058,7 +1059,7 @@ class TanksPage(QWidget):
             if current.asset_id==tank.asset_id:
                 self.table.selectRow(row); self.table.scrollToItem(self.table.item(row,2)); break
     def delete_tank(self,tank):
-        if QMessageBox.question(self,"Delete tank",f"Delete {tank.name} and its linked sensors, readings, valves, transactions, alerts, equipment and maintenance records? This cannot be undone.")==QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self,"Delete tank",f"Delete {tank.name}? Tanks with linked operational records cannot be deleted.")==QMessageBox.StandardButton.Yes:
             try: self.repo.delete_tank(tank.asset_id); self.refresh(); self.changed()
             except Exception as exc: QMessageBox.critical(self,"Delete failed",str(exc))
 
