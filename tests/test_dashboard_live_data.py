@@ -43,6 +43,18 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         self.assertEqual(page.maintenance_list.count(), 2)
 
+    def test_empty_alert_state_and_active_alert_count(self):
+        repository = main.DemoRepository()
+        repository._alerts = []
+        page = main.DashboardPage(repository, "Test operator")
+
+        self.assertEqual(page.alert_list.count(), 1)
+        self.assertEqual(main.active_alert_count(repository.alerts()), 0)
+        self.assertEqual(main.active_alert_count([
+            main.Alert(1, "Open", "TNK-001", "Warning", "now", "detail"),
+            main.Alert(2, "Closed", "TNK-002", "Info", "then", "detail", True),
+        ]), 1)
+
     def test_device_status_does_not_equate_listener_with_device(self):
         waiting = main.device_status_presentation("waiting")
         disconnected = main.device_status_presentation("disconnected")

@@ -72,6 +72,10 @@ def device_status_presentation(listener_state: str, device_id: str = "",
     return "DEVICE ACTIVE · DATA SAVED", f"Latest telemetry from {device_id} was written to PostgreSQL.", True, False
 
 
+def active_alert_count(alerts: list[Alert]) -> int:
+    return sum(not alert.resolved for alert in alerts)
+
+
 def parse_telemetry_line(raw: bytes | str) -> dict:
     """Extract and validate telemetry even when the board prefixes startup text."""
     text = raw.decode("utf-8-sig", errors="ignore") if isinstance(raw, bytes) else str(raw)
@@ -1025,7 +1029,7 @@ class DashboardPage(QWidget):
         super().__init__(); self.repo = repo; self.username=username
         root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(18)
         top = QHBoxLayout(); top.addWidget(section_heading(f"Welcome, {self.username} 👋", "Here’s what’s happening across your water network.")); top.addStretch()
-        live = QLabel("●  LIVE SYSTEM"); live.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:10px;padding:8px 12px;font-size:11px;font-weight:700;"); top.addWidget(live,0,Qt.AlignmentFlag.AlignTop); root.addLayout(top)
+        live = QLabel("●  SAMPLE DATA" if isinstance(repo,DemoRepository) else "●  DATABASE DATA"); live.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:10px;padding:8px 12px;font-size:11px;font-weight:700;"); top.addWidget(live,0,Qt.AlignmentFlag.AlignTop); root.addLayout(top)
         self.metrics = QGridLayout(); self.metrics.setSpacing(12); self.metrics.setContentsMargins(0,0,0,0); root.addLayout(self.metrics); self._metric_cards=[]
         live_card=card(); live_layout=QHBoxLayout(live_card); live_layout.setContentsMargins(16,12,16,12)
         live_layout.addWidget(label("ESP32 LIVE TELEMETRY","sectionTitle")); live_layout.addStretch()
@@ -1077,7 +1081,10 @@ class DashboardPage(QWidget):
         while self.alert_list.count():
             item=self.alert_list.takeAt(0); w=item.widget()
             if w: w.deleteLater()
-        for alert in [a for a in alerts if not a.resolved][:3]:
+        active_alerts=[a for a in alerts if not a.resolved]
+        if not active_alerts:
+            self.alert_list.addWidget(label("No active alerts","muted"))
+        for alert in active_alerts[:3]:
             row=QHBoxLayout(); dot=label("●"); color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]; dot.setStyleSheet(f"color:{color};"); row.addWidget(dot); col=QVBoxLayout(); col.addWidget(label(alert.title)); col.addWidget(label(f"{alert.tank}  ·  {alert.time}","muted")); row.addLayout(col,1); self.alert_list.addLayout(row)
 
 
@@ -1097,7 +1104,7 @@ class TanksPage(QWidget):
         head=QHBoxLayout(); head.addWidget(section_heading("Tank management","Monitor levels, flow and connected equipment.")); head.addStretch(); self.search=QLineEdit(); self.search.setPlaceholderText("⌕  Search tanks..."); self.search.setMaximumWidth(220); self.filter=QComboBox(); self.filter.addItem("All communities"); self.filter.addItems([c.name for c in repo.communities()]); add=make_button("＋  Add tank",True); add.clicked.connect(self.add_tank); head.addWidget(self.search); head.addWidget(self.filter); head.addWidget(add); root.addLayout(head)
         summary=QHBoxLayout()
         self.summary_values=[]
-        for text,detail,color in [("0 connected","All network tanks",PALETTE["blue"]),("0% average","Network fill level",PALETTE["green"]),("0 critical","Immediate follow-up",PALETTE["red"])]:
+        for text,detail,color in [("0 tanks","Registered network tanks",PALETTE["blue"]),("0% average","Network fill level",PALETTE["green"]),("0 critical","Immediate follow-up",PALETTE["red"])]:
             f=card(); l=QVBoxLayout(f); l.setContentsMargins(15,12,15,12); v=label(text); v.setStyleSheet(f"font-size:17px;font-weight:700;color:{color};"); l.addWidget(v); l.addWidget(label(detail,"muted")); summary.addWidget(f); self.summary_values.append(v)
         root.addLayout(summary)
         self.table=QTableWidget(0,7); self.table.setHorizontalHeaderLabels(["TANK / COMMUNITY","LEVEL","CAPACITY","FLOW","VALVE","STATUS","ACTIONS"]); self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(6,QHeaderView.ResizeMode.Fixed); self.table.horizontalHeader().resizeSection(6,164)
@@ -1106,7 +1113,7 @@ class TanksPage(QWidget):
     def refresh(self):
         query=self.search.text().lower(); community=self.filter.currentText(); tanks=[t for t in self.repo.tanks() if (not query or query in t.name.lower() or query in t.community.lower()) and (community=="All communities" or t.community==community)]
         all_tanks=self.repo.tanks(); average=round(sum(t.percentage for t in all_tanks)/len(all_tanks)) if all_tanks else 0
-        for widget,value in zip(self.summary_values,(f"{len(all_tanks):02d} connected",f"{average}% average",f"{sum(t.health=='Critical' for t in all_tanks):02d} critical")): widget.setText(value)
+        for widget,value in zip(self.summary_values,(f"{len(all_tanks):02d} tanks",f"{average}% average",f"{sum(t.health=='Critical' for t in all_tanks):02d} critical")): widget.setText(value)
         self.table.setRowCount(len(tanks))
         for r,t in enumerate(tanks):
             c=QWidget(); cl=QVBoxLayout(c); cl.setContentsMargins(8,5,8,5); cl.addWidget(label(t.name)); cl.addWidget(label(f"{t.community} · Updated {t.updated}","muted")); self.table.setCellWidget(r,0,c)
@@ -1411,15 +1418,16 @@ class GenericPage(QWidget):
 
 
 class AlertsPage(QWidget):
-    def __init__(self, repo: AssetRepository):
-        super().__init__(); self.repo=repo; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
+    def __init__(self, repo: AssetRepository, changed=None):
+        super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_host=QWidget(); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); root.addWidget(self.scroll,1); self.refresh()
     def refresh(self):
         while self.list.count():
             item=self.list.takeAt(0)
             if item.widget(): item.widget().deleteLater()
-        for a in self.repo.alerts():
+        alerts=self.repo.alerts()
+        for a in alerts:
             frame=card(); frame.setMinimumHeight(118); row=QHBoxLayout(frame); row.setContentsMargins(16,14,16,14); row.setSpacing(14)
             col=PALETTE["red"] if a.severity=="Critical" else PALETTE["orange"] if a.severity=="Warning" else PALETTE["blue"]
             icon=label("!"); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(38,38); icon.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:12px;font-size:17px;font-weight:700;"); row.addWidget(icon,0,Qt.AlignmentFlag.AlignTop)
@@ -1431,9 +1439,13 @@ class AlertsPage(QWidget):
             if not a.resolved:
                 button=make_button("Mark resolved"); button.clicked.connect(lambda checked=False,x=a:self.resolve(x)); actions.addWidget(button,0,Qt.AlignmentFlag.AlignRight)
             actions.addStretch(); row.addLayout(actions); self.list.addWidget(frame)
+        if not alerts:
+            self.list.addWidget(label("No alerts recorded","muted"))
         self.list.addStretch(1)
     def resolve(self,alert):
-        try: self.repo.resolve_alert(alert.alert_id); self.refresh()
+        try:
+            self.repo.resolve_alert(alert.alert_id); self.refresh()
+            if self.changed: self.changed()
         except Exception as exc: QMessageBox.critical(self,"Could not resolve alert",str(exc))
 
 
@@ -1452,10 +1464,10 @@ class SwimsWindow(QMainWindow):
             b=QPushButton(f"{icon}    {title}"); b.setObjectName("nav"); b.setProperty("selected",title=="Dashboard"); b.clicked.connect(lambda checked=False,x=title:self.navigate(x)); sl.addWidget(b); self.nav_buttons.append((title,b))
         sl.addStretch(); profile=QFrame(); profile.setStyleSheet("background:#1B3A53;border-radius:12px;"); pl=QHBoxLayout(profile); pl.setContentsMargins(10,10,10,10); avatar=QLabel(username[:2].upper()); avatar.setAlignment(Qt.AlignmentFlag.AlignCenter); avatar.setFixedSize(34,34); avatar.setStyleSheet("background:#2E607D;color:white;border-radius:17px;font-weight:700;"); pl.addWidget(avatar); ptxt=QVBoxLayout(); pn=QLabel(username); pn.setStyleSheet("color:white;font-size:11px;font-weight:600;"); pr=QLabel("System operator"); pr.setStyleSheet("color:#91A9BB;font-size:10px;"); ptxt.addWidget(pn); ptxt.addWidget(pr); pl.addLayout(ptxt); sl.addWidget(profile); outer.addWidget(sidebar)
         body=QWidget(); bl=QVBoxLayout(body); bl.setContentsMargins(27,20,27,20); bl.setSpacing(18)
-        top=QHBoxLayout(); breadcrumb=QLabel("Operations  /  <b>Dashboard</b>"); breadcrumb.setStyleSheet("color:#8295A6;"); top.addWidget(breadcrumb); top.addStretch(); self.conn=QLabel("●  DEMO DATA" if demo else "●  POSTGRESQL CONNECTED"); self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.addWidget(self.conn); self.theme_button=QPushButton("◐  Dark mode"); self.theme_button.setCheckable(True); self.theme_button.toggled.connect(self.toggle_theme); top.addWidget(self.theme_button); bell=QPushButton("♧  3"); bell.clicked.connect(lambda:self.navigate("Alerts")); top.addWidget(bell); bl.addLayout(top)
+        top=QHBoxLayout(); breadcrumb=QLabel("Operations  /  <b>Dashboard</b>"); breadcrumb.setStyleSheet("color:#8295A6;"); top.addWidget(breadcrumb); top.addStretch(); self.conn=QLabel("●  DEMO DATA" if demo else "●  POSTGRESQL CONNECTED"); self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.addWidget(self.conn); self.theme_button=QPushButton("◐  Dark mode"); self.theme_button.setCheckable(True); self.theme_button.toggled.connect(self.toggle_theme); top.addWidget(self.theme_button); self.alert_button=QPushButton("♧  0"); self.alert_button.clicked.connect(lambda:self.navigate("Alerts")); top.addWidget(self.alert_button); bl.addLayout(top)
         self.device_conn=QLabel("ESP32 DISCONNECTED"); self.device_conn.setStyleSheet("color:#B7791F;background:#FFF4DE;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.insertWidget(2,self.device_conn)
         self.page_stack=QStackedWidget(); bl.addWidget(self.page_stack,1); outer.addWidget(body,1); self.breadcrumb=breadcrumb
-        self.dashboard=DashboardPage(repo,username); self.dashboard.view_all_button.clicked.connect(lambda:self.navigate("Alerts")); self.tanks=TanksPage(repo,self.refresh_dashboard); self.alerts=AlertsPage(repo)
+        self.dashboard=DashboardPage(repo,username); self.dashboard.view_all_button.clicked.connect(lambda:self.navigate("Alerts")); self.tanks=TanksPage(repo,self.refresh_dashboard); self.alerts=AlertsPage(repo,self.update_alert_badge)
         profile=SettingsPage(self.toggle_theme,username,self.logout); self.settings=profile
         self.page_map={"Dashboard":self.dashboard,
             "Communities":CommunityPage(repo,self.community_changed),
@@ -1523,6 +1535,7 @@ class SwimsWindow(QMainWindow):
                 self._device_save_errors.pop(device_id,None)
                 self.dashboard.update_live_telemetry(payload)
                 self.dashboard.refresh(); self.alerts.refresh()
+                self.update_alert_badge()
                 sensors=self.page_map.get("Sensors")
                 if isinstance(sensors,GenericPage): sensors.refresh()
             self.refresh_device_status()
@@ -1547,6 +1560,7 @@ class SwimsWindow(QMainWindow):
         if title=="Communities": self.page_map[title].refresh()
         if isinstance(self.page_map[title],GenericPage): self.page_map[title].refresh()
         if title=="Reports": self.page_map[title].refresh()
+        self.update_alert_badge()
     def logout(self):
         self.stop_serial_worker()
         self.hide()
@@ -1555,7 +1569,10 @@ class SwimsWindow(QMainWindow):
             self.next_window=SwimsWindow(self.repo,self.demo,login.username.text())
             self.next_window.show()
         self.close()
-    def refresh_dashboard(self): self.dashboard.refresh()
+    def update_alert_badge(self):
+        self.alert_button.setText(f"♧  {active_alert_count(self.repo.alerts())}")
+    def refresh_dashboard(self):
+        self.dashboard.refresh(); self.update_alert_badge()
     def community_changed(self):
         self.dashboard.refresh()
         self.tanks.filter.blockSignals(True)
