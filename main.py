@@ -331,6 +331,9 @@ class AssetRepository(ABC):
     @abstractmethod
     def level_history(self, limit: int = 120) -> list[tuple[datetime, float]]: ...
 
+    @abstractmethod
+    def hourly_usage_today(self) -> list[tuple[int, float]]: ...
+
 
 class DemoRepository(AssetRepository):
     """Small in-memory dataset for an immediate, offline demo."""
@@ -451,6 +454,21 @@ class DemoRepository(AssetRepository):
 
     def level_history(self, limit=120):
         return list(self._telemetry_history)[-max(0, int(limit)):]
+
+    def hourly_usage_today(self) -> list[tuple[int, float]]:
+        totals = {}
+        today = date.today()
+        for _, fields in self._records.get("transactions", []):
+            if len(fields) < 4 or fields[1].strip().upper() != "USAGE":
+                continue
+            try:
+                stamp = datetime.fromisoformat(fields[3])
+                litres = float(fields[2])
+            except (TypeError, ValueError):
+                continue
+            if stamp.date() == today and math.isfinite(litres) and litres >= 0:
+                totals[stamp.hour] = totals.get(stamp.hour, 0.0) + litres
+        return sorted(totals.items())
 
 
 class PostgresRepository(AssetRepository):
@@ -772,6 +790,15 @@ class PostgresRepository(AssetRepository):
                 ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s""", (max(0, int(limit)),))
             return list(reversed(cur.fetchall()))
 
+    def hourly_usage_today(self) -> list[tuple[int, float]]:
+        with self._db.cursor() as cur:
+            cur.execute("""SELECT EXTRACT(HOUR FROM transaction_date)::integer,SUM(litres)
+                FROM water_transactions
+                WHERE transaction_type='USAGE' AND transaction_date >= CURRENT_DATE
+                    AND transaction_date < CURRENT_DATE + INTERVAL '1 day'
+                GROUP BY 1 ORDER BY 1""")
+            return [(hour, float(litres)) for hour, litres in cur.fetchall()]
+
 
 # --------------------------------- Styling ---------------------------------
 PALETTE = {
@@ -882,24 +909,39 @@ class DonutChart(QWidget):
 
 
 class UsageChart(QWidget):
-    def __init__(self): super().__init__(); self.setMinimumHeight(160); self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    def __init__(self):
+        super().__init__(); self.setMinimumHeight(160); self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.values = [0.0] * 24; self.has_data = False
+
+    def set_hourly_values(self, rows):
+        self.values = [0.0] * 24
+        for hour, litres in rows:
+            if 0 <= int(hour) < 24:
+                self.values[int(hour)] = max(0.0, float(litres))
+        self.has_data = any(value > 0 for value in self.values)
+        self.update()
+
     def paintEvent(self, event):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); r = self.rect().adjusted(32, 12, -12, -28)
-        vals = [42, 52, 44, 68, 56, 77, 60, 82, 71, 91, 76, 66]
+        if not self.has_data:
+            p.setPen(QColor(PALETTE["muted"])); p.drawText(r, Qt.AlignmentFlag.AlignCenter, "No usage records today")
+            return
+        vals = self.values
+        maximum = max(vals)
         for tick in range(4):
             y = r.top() + tick * r.height() / 3
             p.setPen(QPen(QColor("#EAF0F4"), 1)); p.drawLine(int(r.left()), int(y), int(r.right()), int(y))
         points = []
         for i, val in enumerate(vals):
-            x = r.left() + i * r.width() / (len(vals)-1); y = r.bottom() - val * r.height()/100
+            x = r.left() + i * r.width() / (len(vals)-1); y = r.bottom() - val * r.height()/maximum
             points.append((int(x), int(y)))
         p.setPen(QPen(QColor(PALETTE["blue"]), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         for a, b in zip(points, points[1:]): p.drawLine(*a, *b)
         p.setBrush(QColor(PALETTE["blue"])); p.setPen(Qt.PenStyle.NoPen)
         for x, y in points: p.drawEllipse(x-3, y-3, 6, 6)
         p.setPen(QColor(PALETTE["muted"])); f = p.font(); f.setPointSize(8); p.setFont(f)
-        for i, t in enumerate(["06:00", "09:00", "12:00", "15:00", "18:00", "Now"]):
-            x = r.left() + i*r.width()/5; p.drawText(int(x-18), r.bottom()+20, t)
+        for hour in (0, 6, 12, 18, 23):
+            x = r.left() + hour*r.width()/23; p.drawText(int(x-18), r.bottom()+20, f"{hour:02}:00")
 
 
 class TankDialog(QDialog):
@@ -984,17 +1026,28 @@ class DashboardPage(QWidget):
             row=QHBoxLayout(); dot=label("●"); dot.setStyleSheet(f"color:{color};font-size:12px;"); row.addWidget(dot); value=label(text,"muted"); row.addWidget(value); row.addStretch(); legend.addLayout(row); legend.addSpacing(12); self.level_legend.append(value)
         legend.addStretch(); chartrow.addLayout(legend,3); ll.addLayout(chartrow); middle.addWidget(level_card,2)
         usage=card(); ul=QVBoxLayout(usage); ul.setContentsMargins(18,16,18,16); ul.setSpacing(8)
-        uh=QHBoxLayout(); uh.addWidget(section_heading("Water usage today", "Distribution network · litres / hour")); uh.addStretch(); delta=label("↗  8.4%", "muted"); delta.setStyleSheet("color:#14835F;font-weight:700;"); uh.addWidget(delta,0,Qt.AlignmentFlag.AlignTop); ul.addLayout(uh); ul.addWidget(UsageChart()); middle.addWidget(usage,3)
+        uh=QHBoxLayout(); uh.addWidget(section_heading("Water usage today", "Recorded usage transactions · litres / hour")); ul.addLayout(uh); self.usage_chart=UsageChart(); ul.addWidget(self.usage_chart); middle.addWidget(usage,3)
         root.addLayout(middle,1)
         bottom=QHBoxLayout(); bottom.setSpacing(14)
         alert_card=card(); al=QVBoxLayout(alert_card); al.setContentsMargins(18,16,18,16); ah=QHBoxLayout(); ah.addWidget(section_heading("Latest alerts","Needs your attention")); ah.addStretch(); self.view_all_button=make_button("View all →"); ah.addWidget(self.view_all_button); al.addLayout(ah); self.alert_list=QVBoxLayout(); al.addLayout(self.alert_list); bottom.addWidget(alert_card,3)
-        maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity"))
-        for title,sub,status in [("Pump inspection · TNK-003","Riverside · Joseph K.","In progress"),("Valve replacement · TNK-002","Hillview · Mariama S.","Scheduled")]:
-            row=QHBoxLayout(); icon=label("⚙"); icon.setStyleSheet("font-size:19px;color:#1687D9;"); row.addWidget(icon); col=QVBoxLayout(); col.addWidget(label(title)); col.addWidget(label(sub,"muted")); row.addLayout(col,1); badge=label(status); badge.setStyleSheet("color:#B7791F;background:#FFF4DE;padding:5px 8px;border-radius:8px;font-size:10px;"); row.addWidget(badge); ml.addLayout(row)
+        maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity")); self.maintenance_list=QVBoxLayout(); ml.addLayout(self.maintenance_list)
         bottom.addWidget(maintenance,2); root.addLayout(bottom,1); self.refresh()
 
     def refresh(self):
         tanks, alerts, communities = self.repo.tanks(), self.repo.alerts(), self.repo.communities()
+        self.usage_chart.set_hourly_values(self.repo.hourly_usage_today())
+        while self.maintenance_list.count():
+            item=self.maintenance_list.takeAt(0); widget=item.widget()
+            if widget: widget.deleteLater()
+        maintenance_records=self.repo.records("maintenance")[:2]
+        if not maintenance_records:
+            self.maintenance_list.addWidget(label("No maintenance records","muted"))
+        for _, fields in maintenance_records:
+            kind,equipment,_,status,stamp,*_=fields
+            row=QHBoxLayout(); icon=label("⚙"); icon.setStyleSheet("font-size:19px;color:#1687D9;"); row.addWidget(icon)
+            details=QVBoxLayout(); details.addWidget(label(f"{kind} · {equipment}")); details.addWidget(label(stamp,"muted")); row.addLayout(details,1)
+            state=label(status); state.setStyleSheet("color:#14835F;background:#E5F6EF;padding:5px 8px;border-radius:8px;font-size:10px;")
+            row.addWidget(state); self.maintenance_list.addLayout(row)
         self.level_chart.set_tanks(tanks)
         counts=[sum(t.health==status for t in tanks) for status in ("Normal","Warning","Critical")]
         for target,color,count in zip(self.level_legend,("Healthy","Needs attention","Critical"),counts): target.setText(f"{color} · {count}")
