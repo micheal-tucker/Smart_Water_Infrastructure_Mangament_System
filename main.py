@@ -18,7 +18,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
@@ -39,7 +39,7 @@ def normalize_device_status(value: str) -> str:
     aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "FULL": "NORMAL", "LOW": "LOW", "LOW_WATER": "LOW",
                "WARNING": "LOW", "CRITICAL": "CRITICAL", "EMPTY": "CRITICAL",
                "ERROR": "SENSOR_ERROR", "FAULT": "SENSOR_ERROR",
-               "OFFLINE": "SENSOR_ERROR", "SENSOR_ERROR": "SENSOR_ERROR"}
+               "SENSOR_ERROR": "SENSOR_ERROR"}
     if state not in aliases:
         raise ValueError(f"Unsupported ESP32 status: {state or '(empty)'}")
     return aliases[state]
@@ -143,16 +143,25 @@ def parse_telemetry_line(raw: bytes | str) -> dict:
             continue
         if isinstance(value, bool):
             raise ValueError(f"{key} must be numeric")
-        try:
-            number = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{key} must be numeric") from exc
+        if not isinstance(value,(int,float)):
+            raise ValueError(f"{key} must be numeric")
+        number = float(value)
         if not math.isfinite(number) or number < minimum or (maximum is not None and number > maximum):
             raise ValueError(f"Invalid {key}")
         result[key] = number
     if state != "SENSOR_ERROR" and (result["distanceCm"] is None or result["levelPercentage"] is None):
         raise ValueError("Distance and level percentage are required")
-    result["validSamples"] = payload.get("validSamples")
+    samples = payload.get("validSamples")
+    if isinstance(samples, bool) or not isinstance(samples, int):
+        raise ValueError("validSamples must be an integer")
+    if not 0 <= samples <= 7:
+        raise ValueError("validSamples must be between 0 and 7")
+    if state != "SENSOR_ERROR" and samples < 3:
+        raise ValueError("Measurement telemetry requires at least 3 valid samples")
+    result["validSamples"] = samples
+    # Keep the complete device response (including legacy FULL and optional fields)
+    # intact for the structured audit record while exposing normalized state to SWIMS.
+    result["_rawPayload"] = payload
     return result
 
 
@@ -160,11 +169,14 @@ class SerialWorker(QThread):
     """Read newline-delimited ESP32 JSON without blocking the UI."""
     telemetry_received = pyqtSignal(dict)
     connection_changed = pyqtSignal(str, str)
+    parser_diagnostic = pyqtSignal(str)
 
     def __init__(self, port: str = "COM6", baudrate: int = 115200):
         super().__init__()
         self.port, self.baudrate = port, baudrate
         self._stop_requested = False
+        self._diagnostics_emitted = 0
+        self.last_parser_diagnostic = ""
 
     def stop(self):
         self._stop_requested = True
@@ -187,7 +199,11 @@ class SerialWorker(QThread):
                             payload = parse_telemetry_line(raw)
                             self.connection_changed.emit("receiving", f"Valid telemetry received from {payload['deviceId']}")
                             self.telemetry_received.emit(payload)
-                        except (ValueError, TypeError):
+                        except (ValueError, TypeError) as exc:
+                            self.last_parser_diagnostic=str(exc)
+                            if self._diagnostics_emitted < 5:
+                                self.parser_diagnostic.emit(str(exc))
+                                self._diagnostics_emitted += 1
                             continue  # Ignore ESP32 startup text and malformed lines.
             except Exception as exc:
                 details = str(exc)
@@ -264,6 +280,8 @@ class WaterTank(WaterAsset):
     @property
     def health(self) -> str:
         state=self.status.upper()
+        if state in {"SENSOR_ERROR","FAULT"}: return "Sensor Error"
+        if state in {"DEVICE_STALE","STALE"}: return "Stale"
         if state in ("CRITICAL","FAULT","MAINTENANCE","OUT_OF_SERVICE","INACTIVE"): return "Critical"
         if state in ("WARNING","LOW_WATER"): return "Warning"
         if self.percentage < 30: return "Critical"
@@ -397,6 +415,12 @@ class AssetRepository(ABC):
                         level_percentage: Optional[float], status: str) -> bool: ...
 
     @abstractmethod
+    def ingest_telemetry(self, payload: dict) -> bool: ...
+
+    @abstractmethod
+    def mark_stale_devices(self, threshold_seconds: int) -> int: ...
+
+    @abstractmethod
     def level_history(self, limit: int = 120) -> list[tuple[datetime, float]]: ...
 
     @abstractmethod
@@ -430,6 +454,9 @@ class DemoRepository(AssetRepository):
         self._next_record_id = {key: len(rows) + 1 for key, rows in SEED_RECORDS.items()}
         self._telemetry_history = deque(maxlen=500)
         self._last_reading = {}
+        self._telemetry_events = deque(maxlen=5000)
+        self._device_states = {}
+        self._last_received = {}
 
     def tanks(self) -> list[WaterTank]: return self._tanks
     def communities(self) -> list[Community]: return self._communities
@@ -503,37 +530,82 @@ class DemoRepository(AssetRepository):
         self._records[category] = [row for row in self._records.get(category, []) if row[0] != record_id]
 
     def apply_telemetry(self, device_id, distance_cm, level_percentage, status):
-        state = normalize_device_status(status)
+        return self.ingest_telemetry({"deviceId":device_id,"distanceCm":distance_cm,
+            "levelPercentage":level_percentage,"status":status,"validSamples":0 if normalize_device_status(status)=="SENSOR_ERROR" else 7})
+
+    def ingest_telemetry(self, payload):
+        device_id=str(payload.get("deviceId", "")).strip()
+        if not device_id: raise ValueError("Telemetry is missing deviceId")
+        state = normalize_device_status(payload.get("status"))
+        distance_cm, level_percentage = payload.get("distanceCm"), payload.get("levelPercentage")
+        samples=payload.get("validSamples")
+        if isinstance(samples,bool) or not isinstance(samples,int) or not 0 <= samples <= 7:
+            raise ValueError("validSamples must be an integer between 0 and 7")
+        if state != "SENSOR_ERROR" and (samples < 3 or distance_cm is None or level_percentage is None):
+            raise ValueError("Measurement telemetry requires distance, percentage, and at least 3 valid samples")
+        if state != "SENSOR_ERROR" or distance_cm is not None:
+            if isinstance(distance_cm,bool) or not math.isfinite(float(distance_cm)) or float(distance_cm)<0:
+                raise ValueError("Invalid sensor distance")
+        if state != "SENSOR_ERROR" or level_percentage is not None:
+            if isinstance(level_percentage,bool) or not math.isfinite(float(level_percentage)) or not 0 <= float(level_percentage) <= 100:
+                raise ValueError("Invalid water-level percentage")
         sensor = next((fields for _, fields in self._records.get("sensors", []) if fields[0] == device_id), None)
         if sensor is None:
             raise ValueError(f"Sensor {device_id} is not registered in SWIMS. Add it from the Sensors page.")
         tank = next((item for item in self._tanks if item.name == sensor[2]), None)
         if tank is None:
             raise ValueError(f"Tank {sensor[2]} linked to {device_id} was not found.")
-        previous = ("SENSOR_ERROR" if str(sensor[4]).upper() in {"FAULT", "SENSOR_ERROR"}
+        previous = self._device_states.get(device_id, "SENSOR_ERROR" if str(sensor[4]).upper() in {"FAULT", "SENSOR_ERROR"}
                     else tank_status_to_device_status(tank.status))
+        now=datetime.now()
+        self._telemetry_events.append({"payload":payload.get("_rawPayload",payload),"deviceId":device_id,"status":state,"received_at":now})
+        self._last_received[device_id]=now
+        self._device_states[device_id]=state
         sensor[4] = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
-        if state != "SENSOR_ERROR":
+        if state == "SENSOR_ERROR":
+            tank.status = "SENSOR_ERROR"
+        else:
             percentage = float(level_percentage)
             distance = float(distance_cm)
             if not math.isfinite(percentage) or not 0 <= percentage <= 100 or not math.isfinite(distance) or distance < 0:
                 raise ValueError("Invalid sensor distance or water-level percentage.")
-            tank.level = round(tank.capacity * percentage / 100)
             tank.status = {"NORMAL": "Normal", "LOW": "Warning", "CRITICAL": "Critical"}[state]
             sensor[3] = f"{distance:.1f} cm"
-            stamp = datetime.now()
-            self._telemetry_history.append((stamp, percentage))
-            self._last_reading[device_id] = stamp
+            stamp = now
+            last_saved=self._last_reading.get(device_id)
+            interval=max(1,int(os.environ.get("SWIMS_TELEMETRY_STORAGE_INTERVAL_SECONDS","5")))
+            if state != previous or last_saved is None or (stamp-last_saved).total_seconds() >= interval:
+                self._telemetry_history.append((stamp, percentage))
+                self._last_reading[device_id] = stamp
         if state != previous:
             for alert in self._alerts:
-                if alert.tank.startswith(tank.name) and alert.title.startswith("ESP32 "):
+                if alert.tank.startswith(tank.name) and alert.title.startswith("ESP32 ") and f"Device {device_id}" in alert.detail:
                     alert.resolved = True
             if state != "NORMAL":
+                title={"LOW":"ESP32 water level low","CRITICAL":"ESP32 water level critical","SENSOR_ERROR":"ESP32 sensor error"}[state]
                 self._alerts.insert(0, Alert(max((a.alert_id for a in self._alerts), default=0) + 1,
-                    f"ESP32 {state.replace('_', ' ').lower()}", f"{tank.name} · {tank.community}",
+                    title, f"{tank.name} · {tank.community}",
                     "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Warning",
-                    datetime.now().strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}."))
+                    now.strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}; valid samples: {samples}; distance: {distance_cm}; level: {level_percentage}%"))
+        for alert in self._alerts:
+            if not alert.resolved and alert.title=="Device Stale" and device_id in alert.detail:
+                alert.resolved=True
         return True
+
+    def mark_stale_devices(self, threshold_seconds):
+        cutoff=datetime.now()-timedelta(seconds=max(1,int(threshold_seconds)))
+        for device_id,last in list(self._last_received.items()):
+            if last >= cutoff: continue
+            sensor=next((fields for _,fields in self._records.get("sensors",[]) if fields[0]==device_id),None)
+            if not sensor: continue
+            tank=next((item for item in self._tanks if item.name==sensor[2]),None)
+            if not tank: continue
+            if any(not a.resolved and a.title=="Device Stale" and a.detail.find(device_id)>=0 for a in self._alerts): continue
+            self._alerts.insert(0,Alert(max((a.alert_id for a in self._alerts),default=0)+1,"Device Stale",
+                f"{tank.name} · {tank.community}","Warning",last.strftime("%Y-%m-%d %H:%M"),
+                f"No telemetry from {device_id} since {last.strftime('%Y-%m-%d %H:%M:%S')}"))
+            tank.status="DEVICE_STALE"
+        return sum(1 for a in self._alerts if not a.resolved and a.title=="Device Stale")
 
     def level_history(self, limit=120):
         return list(self._telemetry_history)[-max(0, int(limit)):]
@@ -660,7 +732,9 @@ class PostgresRepository(AssetRepository):
             result=[]
             for alert_id,kind,tank,stamp,detail,resolved in cur.fetchall():
                 normalized=kind.replace("_"," ").title(); upper=kind.upper()
-                severity="Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info"
+                known_severity={"SENSOR_ERROR":"Critical","WATER_LEVEL_CRITICAL":"Critical",
+                    "WATER_LEVEL_LOW":"Warning","DEVICE_STALE":"Warning"}
+                severity=known_severity.get(upper,"Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info")
                 result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved))
             return result
 
@@ -865,15 +939,31 @@ class PostgresRepository(AssetRepository):
             if owns_transaction: self._db.autocommit=True
 
     def apply_telemetry(self, device_id, distance_cm, level_percentage, status):
-        state = normalize_device_status(status)
+        return self.ingest_telemetry({"deviceId":device_id,"distanceCm":distance_cm,
+            "levelPercentage":level_percentage,"status":status,"validSamples":0 if normalize_device_status(status)=="SENSOR_ERROR" else 7})
+
+    def ingest_telemetry(self, payload):
+        device_id=str(payload.get("deviceId", "")).strip()
+        if not device_id: raise ValueError("Telemetry is missing deviceId")
+        original=payload.get("_rawPayload",payload)
+        state = normalize_device_status(payload.get("status"))
+        distance_cm, level_percentage = payload.get("distanceCm"), payload.get("levelPercentage")
+        samples=payload.get("validSamples")
+        if isinstance(samples,bool) or not isinstance(samples,int) or not 0 <= samples <= 7:
+            raise ValueError("validSamples must be an integer between 0 and 7")
+        if state != "SENSOR_ERROR" and (samples < 3 or distance_cm is None or level_percentage is None):
+            raise ValueError("Measurement telemetry requires distance, percentage, and at least 3 valid samples")
         distance = None if distance_cm is None else float(distance_cm)
         percentage = None if level_percentage is None else float(level_percentage)
-        if distance is not None and (not math.isfinite(distance) or distance < 0):
+        if distance is not None and (isinstance(distance_cm,bool) or not math.isfinite(distance) or distance < 0):
             raise ValueError("Invalid sensor distance.")
         if state != "SENSOR_ERROR":
             if distance is None or percentage is None or not math.isfinite(percentage):
                 raise ValueError("Valid distance and water-level percentage are required.")
-            percentage = max(0.0, min(percentage, 100.0))
+            if isinstance(level_percentage,bool) or not 0 <= percentage <= 100:
+                raise ValueError("Water-level percentage must be between 0 and 100.")
+        elif percentage is not None and (isinstance(level_percentage,bool) or not math.isfinite(percentage) or not 0 <= percentage <= 100):
+            raise ValueError("Invalid water-level percentage.")
         owns_transaction = self._db.autocommit
         if owns_transaction: self._db.autocommit = False
         try:
@@ -888,22 +978,42 @@ class PostgresRepository(AssetRepository):
                 previous = "SENSOR_ERROR" if str(old_sensor_status).upper() in {"FAULT", "SENSOR_ERROR"} else tank_status_to_device_status(old_tank_status)
                 new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
                 cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
+                cur.execute("UPDATE alerts SET resolved=TRUE WHERE sensor_id=%s AND resolved=FALSE AND alert_type='DEVICE_STALE'",(sensor_id,))
+                if state == "SENSOR_ERROR":
+                    cur.execute("UPDATE water_tanks SET status='SENSOR_ERROR' WHERE tank_id=%s",(tank_id,))
+                try:
+                    from psycopg2.extras import Json
+                    raw_json=Json(original, dumps=lambda value: json.dumps(value, allow_nan=False))
+                except ImportError as exc:
+                    raise RuntimeError("psycopg2 JSON support is required for telemetry persistence") from exc
+                device_timestamp=original.get("deviceTimestamp",original.get("timestamp"))
+                sequence_number=original.get("sequenceNumber",original.get("sequence"))
+                cur.execute("""INSERT INTO sensor_telemetry
+                    (sensor_id,device_code,received_at,device_timestamp,distance_cm,level_percentage,
+                     device_status,valid_samples,sequence_number,raw_payload)
+                    VALUES(%s,%s,NOW(),%s,%s,%s,%s,%s,%s,%s)""",
+                    (sensor_id,device_id,device_timestamp,distance,percentage,state,samples,sequence_number,raw_json))
                 if state != "SENSOR_ERROR":
-                    tank_level = float(capacity) * percentage / 100
                     tank_status = {"NORMAL": "ACTIVE", "LOW": "WARNING", "CRITICAL": "CRITICAL"}[state]
-                    cur.execute("UPDATE water_tanks SET current_level=%s,status=%s WHERE tank_id=%s",
-                                (tank_level, tank_status, tank_id))
-                    measurements = [(distance, "cm"), (percentage, "%")]
-                    for value, unit in measurements:
-                        cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
-                                    (sensor_id, value, unit, new_sensor_status))
+                    # Preserve operator-entered tank volume: the ESP32 uses unverified
+                    # bottle calibration, so its percentage is not a volume estimate.
+                    cur.execute("UPDATE water_tanks SET status=%s WHERE tank_id=%s", (tank_status, tank_id))
+                    cur.execute("SELECT MAX(reading_time) FROM sensor_readings WHERE sensor_id=%s AND reading_unit='%%'",(sensor_id,))
+                    last_numeric=cur.fetchone()[0]
+                    interval=max(1,int(os.environ.get("SWIMS_TELEMETRY_STORAGE_INTERVAL_SECONDS","5")))
+                    if state != previous or last_numeric is None or (datetime.now()-last_numeric).total_seconds() >= interval:
+                        for value, unit in ((distance,"cm"),(percentage,"%")):
+                            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
+                                        (sensor_id,value,unit,new_sensor_status))
                 if state != previous:
-                    cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND resolved=FALSE AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')", (tank_id,))
+                    cur.execute("UPDATE alerts SET resolved=TRUE WHERE sensor_id=%s AND resolved=FALSE AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')", (sensor_id,))
                     if state != "NORMAL":
                         kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
-                        detail = f"Device {device_id} reported {state}."
-                        cur.execute("INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,NOW(),FALSE)",
-                                    (tank_id, kind, detail))
+                        detail = (f"Device {device_id} reported {state}. Sensor ID: {sensor_id}; tank: {tank_code}; "
+                                  f"distance: {distance if distance is not None else 'unavailable'} cm; "
+                                  f"level: {percentage if percentage is not None else 'unavailable'}%; valid samples: {samples}.")
+                        cur.execute("INSERT INTO alerts(tank_id,sensor_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,%s,NOW(),FALSE)",
+                                    (tank_id, sensor_id, kind, detail))
             if owns_transaction: self._db.commit()
             return True
         except Exception:
@@ -918,6 +1028,41 @@ class PostgresRepository(AssetRepository):
                 JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%%'
                 ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s""", (max(0, int(limit)),))
             return list(reversed(cur.fetchall()))
+
+    def mark_stale_devices(self, threshold_seconds):
+        threshold=max(1,int(threshold_seconds))
+        owns_transaction=self._db.autocommit
+        if owns_transaction: self._db.autocommit=False
+        try:
+            with self._db.cursor() as cur:
+                cur.execute("""SELECT s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name,
+                    MAX(t.received_at) AS last_received
+                    FROM sensors s JOIN water_tanks w USING(tank_id) JOIN communities c USING(community_id)
+                    JOIN sensor_telemetry t ON t.sensor_id=s.sensor_id
+                    GROUP BY s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name
+                    HAVING MAX(t.received_at) < NOW()-(%s * INTERVAL '1 second')""",(threshold,))
+                stale=cur.fetchall()
+                for sensor_id,device_code,tank_id,tank_code,community,last_received in stale:
+                    cur.execute("SELECT sensor_id FROM sensors WHERE sensor_id=%s FOR UPDATE",(sensor_id,))
+                    cur.execute("SELECT MAX(received_at) FROM sensor_telemetry WHERE sensor_id=%s",(sensor_id,))
+                    current_last=cur.fetchone()[0]
+                    if current_last is None or (datetime.now(current_last.tzinfo)-current_last).total_seconds() <= threshold:
+                        continue
+                    cur.execute("SELECT 1 FROM alerts WHERE sensor_id=%s AND alert_type='DEVICE_STALE' AND resolved=FALSE LIMIT 1 FOR UPDATE",(sensor_id,))
+                    if cur.fetchone(): continue
+                    cur.execute("UPDATE sensors SET status='STALE' WHERE sensor_id=%s",(sensor_id,))
+                    cur.execute("UPDATE water_tanks SET status='DEVICE_STALE' WHERE tank_id=%s",(tank_id,))
+                    detail=f"No telemetry from {device_code} since {last_received.isoformat()}; tank {tank_code}, community {community}."
+                    cur.execute("INSERT INTO alerts(tank_id,sensor_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,'DEVICE_STALE',%s,NOW(),FALSE)",(tank_id,sensor_id,detail))
+                cur.execute("SELECT COUNT(*) FROM alerts WHERE alert_type='DEVICE_STALE' AND resolved=FALSE")
+                count=cur.fetchone()[0]
+            if owns_transaction: self._db.commit()
+            return count
+        except Exception:
+            if owns_transaction: self._db.rollback()
+            raise
+        finally:
+            if owns_transaction: self._db.autocommit=True
 
     def hourly_usage_today(self) -> list[tuple[int, float]]:
         with self._db.cursor() as cur:
@@ -1524,6 +1669,7 @@ class GenericPage(QWidget):
 class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
         super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
+        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Open alerts","Resolved alerts","Critical","Warning"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_host=QWidget(); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); root.addWidget(self.scroll,1); self.refresh()
     def refresh(self):
@@ -1531,6 +1677,12 @@ class AlertsPage(QWidget):
             item=self.list.takeAt(0)
             if item.widget(): item.widget().deleteLater()
         alerts=self.repo.alerts()
+        selected=self.alert_filter.currentText() if hasattr(self,"alert_filter") else "All alerts"
+        search=self.alert_search.text().strip().casefold() if hasattr(self,"alert_search") else ""
+        if selected=="Open alerts": alerts=[a for a in alerts if not a.resolved]
+        elif selected=="Resolved alerts": alerts=[a for a in alerts if a.resolved]
+        elif selected in {"Critical","Warning"}: alerts=[a for a in alerts if a.severity==selected]
+        if search: alerts=[a for a in alerts if search in (a.title+" "+a.tank+" "+a.detail).casefold()]
         for a in alerts:
             frame=card(); frame.setMinimumHeight(118); row=QHBoxLayout(frame); row.setContentsMargins(16,14,16,14); row.setSpacing(14)
             col=PALETTE["red"] if a.severity=="Critical" else PALETTE["orange"] if a.severity=="Warning" else PALETTE["blue"]
@@ -1602,6 +1754,18 @@ class SwimsWindow(QMainWindow):
         self.serial_worker.start()
         self.device_status_timer=QTimer(self); self.device_status_timer.setInterval(1000)
         self.device_status_timer.timeout.connect(self.refresh_device_status); self.device_status_timer.start()
+        self._stale_alert_count=0
+        self.stale_check_timer=QTimer(self); self.stale_check_timer.setInterval(10000)
+        self.stale_check_timer.timeout.connect(self.check_stale_devices); self.stale_check_timer.start()
+
+    def check_stale_devices(self):
+        try:
+            count=self.repo.mark_stale_devices(self._device_freshness_seconds)
+            if count!=self._stale_alert_count:
+                self._stale_alert_count=count
+                self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh(); self.update_alert_badge()
+        except Exception as exc:
+            self._device_save_errors["monitor"] = f"Stale-device check failed: {exc}"
 
     def set_device_status(self, text, message, active=False, error=False):
         color="#14835F" if active else "#B93F49" if error else "#B7791F"
@@ -1633,17 +1797,18 @@ class SwimsWindow(QMainWindow):
             status=normalize_device_status(payload.get("status"))
             now=time.monotonic()
             self._device_last_received[device_id]=now
-            if now-self._device_saved_at.get(device_id,0)>=5 or self._device_saved_state.get(device_id)!=status:
-                self.repo.apply_telemetry(device_id,payload.get("distanceCm"),payload.get("levelPercentage"),status)
-                self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
-                self._device_save_errors.pop(device_id,None)
-                self.dashboard.update_live_telemetry(payload)
-                self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
-                if self.page_stack.currentWidget() is self.tanks:
-                    self.tanks.refresh()
-                self.update_alert_badge()
-                sensors=self.page_map.get("Sensors")
-                if isinstance(sensors,GenericPage): sensors.refresh()
+            # Receipt and database persistence are separate states. Update the
+            # live display immediately; only report saved after the repository commits.
+            self.dashboard.update_live_telemetry(payload)
+            self.repo.ingest_telemetry(payload)
+            self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
+            self._device_save_errors.pop(device_id,None)
+            self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
+            if self.page_stack.currentWidget() is self.tanks:
+                self.tanks.refresh()
+            self.update_alert_badge()
+            sensors=self.page_map.get("Sensors")
+            if isinstance(sensors,GenericPage): sensors.refresh()
             self.refresh_device_status()
         except Exception as exc:
             if device_id:
@@ -1655,7 +1820,7 @@ class SwimsWindow(QMainWindow):
         if worker and worker.isRunning(): worker.stop(); worker.wait(2500)
 
     def closeEvent(self, event):
-        self.device_status_timer.stop(); self.stop_serial_worker(); super().closeEvent(event)
+        self.device_status_timer.stop(); self.stale_check_timer.stop(); self.stop_serial_worker(); super().closeEvent(event)
 
     def navigate(self,title):
         index=list(self.page_map).index(title); self.page_stack.setCurrentIndex(index); self.breadcrumb.setText(f"Operations  /  <b>{title}</b>")

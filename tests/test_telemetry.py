@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import main
@@ -33,10 +34,29 @@ class TelemetryTests(unittest.TestCase):
                 main.parse_telemetry_line(json.dumps(payload))
 
     def test_sensor_error_does_not_require_fake_measurements(self):
-        parsed = main.parse_telemetry_line(json.dumps({"deviceId": "SEN-UL-001", "status": "SENSOR_ERROR"}))
+        parsed = main.parse_telemetry_line(json.dumps({"deviceId": "SEN-UL-001", "status": "SENSOR_ERROR",
+            "distanceCm":None,"levelPercentage":None,"validSamples":0}))
 
         self.assertIsNone(parsed["distanceCm"])
         self.assertIsNone(parsed["levelPercentage"])
+        self.assertEqual(parsed["validSamples"],0)
+
+    def test_parser_enforces_sample_count_and_finite_values(self):
+        base={"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":2.4,
+              "levelPercentage":69.1,"validSamples":7}
+        for field,value in (("validSamples",True),("validSamples",2),("validSamples",8),
+                            ("distanceCm",-1),("distanceCm",float("nan")),
+                            ("levelPercentage",101),("levelPercentage",float("inf"))):
+            bad=dict(base); bad[field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                main.parse_telemetry_line(json.dumps(bad))
+
+    def test_full_raw_device_status_is_preserved(self):
+        original={"deviceId":"SEN-UL-001","status":"FULL","distanceCm":2.9,
+                  "levelPercentage":100,"validSamples":7}
+        parsed=main.parse_telemetry_line("boot noise "+json.dumps(original))
+        self.assertEqual(parsed["status"],"NORMAL")
+        self.assertEqual(parsed["_rawPayload"]["status"],"FULL")
 
     def test_demo_repository_does_not_duplicate_sensor_error_alerts(self):
         repository = main.DemoRepository()
@@ -56,6 +76,29 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not registered"):
             repository.apply_telemetry("unknown-device", 20, 50, "NORMAL")
 
+    def test_demo_telemetry_does_not_convert_uncalibrated_percent_to_litres(self):
+        repository=main.DemoRepository()
+        tank=next(t for t in repository.tanks() if t.name=="TNK-001")
+        initial=tank.level
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"LOW","distanceCm":4.9,
+            "levelPercentage":69.1,"validSamples":7})
+        self.assertEqual(tank.level,initial)
+        active=[a for a in repository.alerts() if not a.resolved and "water level low" in a.title]
+        self.assertEqual(len(active),1)
+
+    def test_demo_stale_alert_is_deduplicated_and_resolved_on_recovery(self):
+        repository=main.DemoRepository()
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":4.9,
+            "levelPercentage":69.1,"validSamples":7})
+        repository._last_received["SEN-UL-001"]=datetime.now()-timedelta(seconds=120)
+        self.assertEqual(repository.mark_stale_devices(60),1)
+        self.assertEqual(repository.mark_stale_devices(60),1)
+        stale=[a for a in repository.alerts() if a.title=="Device Stale" and not a.resolved]
+        self.assertEqual(len(stale),1)
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":4.8,
+            "levelPercentage":70,"validSamples":7})
+        self.assertTrue(stale[0].resolved)
+
     def test_successful_telemetry_refreshes_visible_tank_page(self):
         repository = main.DemoRepository()
         with patch.object(main.SerialWorker, "start", lambda self: None):
@@ -63,7 +106,7 @@ class TelemetryTests(unittest.TestCase):
         try:
             window.navigate("Tank management")
             window.handle_telemetry({"deviceId": "SEN-UL-001", "distanceCm": 42.5,
-                                     "levelPercentage": 40, "status": "NORMAL"})
+                                     "levelPercentage": 40, "status": "NORMAL", "validSamples":7})
 
             level_cell = window.tanks.table.cellWidget(0, 1)
             self.assertEqual(level_cell.layout().itemAt(0).widget().text(), "40%")
