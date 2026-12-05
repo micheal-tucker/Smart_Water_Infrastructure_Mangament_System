@@ -530,6 +530,46 @@ class PostgresRepository(AssetRepository):
             missing=[f"{table}.{column}" for table,columns in required.items() for column in columns if column not in available.get(table,set())]
             if missing:
                 raise RuntimeError("The configured database does not match the SWIMS schema. Missing: " + ", ".join(missing))
+            expected_primary_keys={
+                ("alerts","alert_id"),("communities","community_id"),("equipment","equipment_id"),
+                ("maintenance","maintenance_id"),("sensor_readings","reading_id"),("sensors","sensor_id"),
+                ("technicians","technician_id"),("valves","valve_id"),("water_tanks","tank_id"),
+                ("water_transactions","transaction_id"),
+            }
+            cur.execute("""SELECT tc.table_name,kcu.column_name FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu USING(constraint_catalog,constraint_schema,constraint_name)
+                WHERE tc.table_schema='public' AND tc.constraint_type='PRIMARY KEY'""")
+            actual_primary_keys=set(cur.fetchall())
+            missing_primary=expected_primary_keys-actual_primary_keys
+            expected_foreign_keys={
+                ("water_tanks","community_id","communities","community_id"),
+                ("sensors","tank_id","water_tanks","tank_id"),
+                ("sensor_readings","sensor_id","sensors","sensor_id"),
+                ("water_transactions","tank_id","water_tanks","tank_id"),
+                ("alerts","tank_id","water_tanks","tank_id"),
+                ("equipment","tank_id","water_tanks","tank_id"),
+                ("valves","tank_id","water_tanks","tank_id"),
+                ("maintenance","equipment_id","equipment","equipment_id"),
+                ("maintenance","technician_id","technicians","technician_id"),
+            }
+            cur.execute("""SELECT tc.table_name,kcu.column_name,ccu.table_name,ccu.column_name
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu USING(constraint_catalog,constraint_schema,constraint_name)
+                JOIN information_schema.constraint_column_usage ccu USING(constraint_catalog,constraint_schema,constraint_name)
+                WHERE tc.table_schema='public' AND tc.constraint_type='FOREIGN KEY'""")
+            missing_foreign=expected_foreign_keys-set(cur.fetchall())
+            expected_unique={("water_tanks","tank_code"),("sensors","sensor_code"),
+                             ("valves","tank_id"),("valves","valve_code")}
+            cur.execute("""SELECT tc.table_name,kcu.column_name FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu USING(constraint_catalog,constraint_schema,constraint_name)
+                WHERE tc.table_schema='public' AND tc.constraint_type='UNIQUE'""")
+            missing_unique=expected_unique-set(cur.fetchall())
+            if missing_primary or missing_foreign or missing_unique:
+                problems=[]
+                if missing_primary: problems.append("primary keys: " + ", ".join(f"{table}.{column}" for table,column in sorted(missing_primary)))
+                if missing_foreign: problems.append("foreign keys: " + ", ".join(f"{table}.{column} → {target}.{target_column}" for table,column,target,target_column in sorted(missing_foreign)))
+                if missing_unique: problems.append("unique constraints: " + ", ".join(f"{table}.{column}" for table,column in sorted(missing_unique)))
+                raise RuntimeError("The configured database is missing required SWIMS constraints (" + "; ".join(problems) + ").")
 
     def tanks(self) -> list[WaterTank]:
         with self._db.cursor() as cur:
