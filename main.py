@@ -453,7 +453,8 @@ class DemoRepository(AssetRepository):
         tank = next((item for item in self._tanks if item.name == sensor[2]), None)
         if tank is None:
             raise ValueError(f"Tank {sensor[2]} linked to {device_id} was not found.")
-        previous = tank_status_to_device_status(tank.status)
+        previous = ("SENSOR_ERROR" if str(sensor[4]).upper() in {"FAULT", "SENSOR_ERROR"}
+                    else tank_status_to_device_status(tank.status))
         sensor[4] = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
         if state != "SENSOR_ERROR":
             percentage = float(level_percentage)
