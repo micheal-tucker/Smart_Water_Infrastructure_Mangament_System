@@ -402,7 +402,17 @@ class DemoRepository(AssetRepository):
         return tank
 
     def delete_tank(self, tank_id: int) -> None:
-        self._tanks = [tank for tank in self._tanks if tank.asset_id != tank_id]
+        tank=next((item for item in self._tanks if item.asset_id==tank_id),None)
+        if not tank: return
+        linked_categories={"sensors":2,"transactions":0,"equipment":2,"valves":1}
+        linked=[category for category,index in linked_categories.items()
+                if any(fields[index]==tank.name for _,fields in self._records.get(category,[]))]
+        if any(alert.tank.split(" · ",1)[0]==tank.name for alert in self._alerts):
+            linked.append("alerts")
+        if linked:
+            raise ValueError("This tank has linked demo records (" + ", ".join(linked)
+                             + "). Reassign references or keep the tank.")
+        self._tanks = [item for item in self._tanks if item.asset_id != tank_id]
 
     def save_community(self, community: Community) -> Community:
         for index, current in enumerate(self._communities):

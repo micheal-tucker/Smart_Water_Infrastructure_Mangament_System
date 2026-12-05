@@ -55,6 +55,18 @@ class DashboardLiveDataTests(unittest.TestCase):
             main.Alert(2, "Closed", "TNK-002", "Info", "then", "detail", True),
         ]), 1)
 
+    def test_demo_tank_deletion_preserves_linked_records(self):
+        repository = main.DemoRepository()
+        reading_count = len(repository.records("sensors"))
+        alert_count = len(repository.alerts())
+
+        with self.assertRaisesRegex(ValueError, "linked demo records"):
+            repository.delete_tank(1)
+
+        self.assertEqual(len(repository.tanks()), 5)
+        self.assertEqual(len(repository.records("sensors")), reading_count)
+        self.assertEqual(len(repository.alerts()), alert_count)
+
     def test_device_status_does_not_equate_listener_with_device(self):
         waiting = main.device_status_presentation("waiting")
         disconnected = main.device_status_presentation("disconnected")
