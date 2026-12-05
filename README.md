@@ -54,7 +54,7 @@ SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `
 
 ## ESP32 serial connection
 
-Install dependencies with `py -m pip install -r requirements.txt`, then set `SWIMS_SERIAL_PORT` and `SWIMS_SERIAL_BAUD` in `.env` if the device does not use `COM6` and `115200`. Register the device code in **Sensors** and link it to the tank it measures. The device sends newline-delimited JSON telemetry.
+Install dependencies with `py -m pip install -r requirements.txt`, then set `SWIMS_SERIAL_PORT` and `SWIMS_SERIAL_BAUD` in `.env` if the device does not use `COM6` and `115200`. `SWIMS_DEVICE_STALE_SECONDS` controls how long a device may go without valid telemetry before it is marked stale (default: 60 seconds). Register the device code in **Sensors** and link it to the tank it measures. The device sends newline-delimited JSON telemetry. The status indicator distinguishes an open listener, recent device messages, successful database saves, stale readings, and serial errors.
 
 Windows grants a serial port to one program at a time. Close Arduino Serial Monitor and any other serial terminal before starting SWIMS. SWIMS keeps the port open while its background reader is active, so close SWIMS before running a standalone `py -c "import serial; ..."` diagnostic. If opening the port returns **Access is denied**, another program still has it open; close that program and reconnect. The port can be listed while it is in use, so seeing `COM6` in `list_ports` does not mean it is available to open.
 

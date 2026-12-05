@@ -43,6 +43,27 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         self.assertEqual(page.maintenance_list.count(), 2)
 
+    def test_device_status_does_not_equate_listener_with_device(self):
+        waiting = main.device_status_presentation("waiting")
+        disconnected = main.device_status_presentation("disconnected")
+
+        self.assertEqual(waiting[0], "LISTENER READY · WAITING FOR TELEMETRY")
+        self.assertFalse(waiting[2])
+        self.assertEqual(disconnected[0], "SERIAL DISCONNECTED")
+        self.assertFalse(disconnected[2])
+        self.assertTrue(disconnected[3])
+
+    def test_device_status_reports_saved_stale_and_failed_samples(self):
+        saved = main.device_status_presentation("receiving", "sensor-1", 2, 60, True)
+        stale = main.device_status_presentation("waiting", "sensor-1", 61, 60, True)
+        failed = main.device_status_presentation("receiving", "sensor-1", 2, 60, False, "write failed")
+
+        self.assertEqual(saved[0], "DEVICE ACTIVE · DATA SAVED")
+        self.assertTrue(saved[2])
+        self.assertEqual(stale[0], "DEVICE STALE")
+        self.assertEqual(failed[0], "TELEMETRY NOT SAVED")
+        self.assertTrue(failed[3])
+
 
 if __name__ == "__main__":
     unittest.main()

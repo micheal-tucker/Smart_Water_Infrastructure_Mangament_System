@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -50,6 +50,26 @@ def tank_status_to_device_status(value: str) -> str:
     if state in {"WARNING", "LOW", "LOW_WATER"}: return "LOW"
     if state in {"FAULT", "SENSOR_ERROR", "OUT_OF_SERVICE"}: return "SENSOR_ERROR"
     return "NORMAL"
+
+
+def device_status_presentation(listener_state: str, device_id: str = "",
+                               seconds_since_sample: Optional[int] = None,
+                               freshness_seconds: int = 60, saved: bool = False,
+                               save_error: str = "", listener_message: str = "") -> tuple[str, str, bool, bool]:
+    """Return an honest label, tooltip, and visual state for telemetry status."""
+    if listener_state in {"disconnected", "unavailable"}:
+        label_text = "SERIAL DISCONNECTED" if listener_state == "disconnected" else "SERIAL UNAVAILABLE"
+        return label_text, listener_message or "The serial listener is not receiving data.", False, True
+    if seconds_since_sample is None:
+        message = listener_message or "The serial port is open; no valid device telemetry has arrived yet."
+        return "LISTENER READY · WAITING FOR TELEMETRY", message, False, False
+    if seconds_since_sample > freshness_seconds:
+        return "DEVICE STALE", f"{device_id}: last valid telemetry was {seconds_since_sample}s ago; threshold is {freshness_seconds}s.", False, False
+    if save_error:
+        return "TELEMETRY NOT SAVED", f"{device_id}: {save_error}", False, True
+    if not saved:
+        return "DEVICE TRANSMITTING · NOT YET SAVED", f"Valid telemetry from {device_id}; waiting for the next database save interval.", False, False
+    return "DEVICE ACTIVE · DATA SAVED", f"Latest telemetry from {device_id} was written to PostgreSQL.", True, False
 
 
 def parse_telemetry_line(raw: bytes | str) -> dict:
@@ -118,6 +138,7 @@ class SerialWorker(QThread):
                             continue
                         try:
                             payload = parse_telemetry_line(raw)
+                            self.connection_changed.emit("receiving", f"Valid telemetry received from {payload['deviceId']}")
                             self.telemetry_received.emit(payload)
                         except (ValueError, TypeError):
                             continue  # Ignore ESP32 startup text and malformed lines.
@@ -1449,10 +1470,13 @@ class SwimsWindow(QMainWindow):
             "Reports":ReportsPage(repo),
             "Profile & settings":profile}
         for _, title in names: self.page_stack.addWidget(self.page_map[title])
-        footer=QHBoxLayout(); footer.addWidget(label("●  All systems operational  ·  Last sync 09:42:18","muted")); footer.addStretch(); footer.addWidget(label("SWIMS v1.0.0  ·  Water services dashboard","muted")); bl.addLayout(footer)
+        footer=QHBoxLayout(); footer.addWidget(label("SWIMS ready · device and database status shown above","muted")); footer.addStretch(); footer.addWidget(label("SWIMS v1.0.0  ·  Water services dashboard","muted")); bl.addLayout(footer)
         self.navigate("Dashboard")
 
-        self._device_saved_at={}; self._device_saved_state={}
+        self._device_saved_at={}; self._device_saved_state={}; self._device_last_received={}; self._device_save_errors={}
+        try: self._device_freshness_seconds=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
+        except ValueError: self._device_freshness_seconds=60
+        self._serial_state="starting"
         serial_port=os.environ.get("SWIMS_SERIAL_PORT","COM6").strip()
         try: serial_baud=int(os.environ.get("SWIMS_SERIAL_BAUD","115200"))
         except ValueError: serial_baud=115200
@@ -1460,35 +1484,59 @@ class SwimsWindow(QMainWindow):
         self.serial_worker.telemetry_received.connect(self.handle_telemetry)
         self.serial_worker.connection_changed.connect(self.handle_device_connection)
         self.serial_worker.start()
+        self.device_status_timer=QTimer(self); self.device_status_timer.setInterval(1000)
+        self.device_status_timer.timeout.connect(self.refresh_device_status); self.device_status_timer.start()
 
-    def handle_device_connection(self, connected, message):
-        self.device_conn.setText("ESP32 CONNECTED" if connected else "ESP32 DISCONNECTED")
-        color="#14835F" if connected else "#B7791F"; background="#E5F6EF" if connected else "#FFF4DE"
+    def set_device_status(self, text, message, active=False, error=False):
+        color="#14835F" if active else "#B93F49" if error else "#B7791F"
+        background="#E5F6EF" if active else "#FFF2F3" if error else "#FFF4DE"
+        self.device_conn.setText(text)
         self.device_conn.setStyleSheet(f"color:{color};background:{background};border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
         self.device_conn.setToolTip(message)
 
+    def handle_device_connection(self, state, message):
+        self._serial_state=state
+        self.refresh_device_status(message)
+
+    def refresh_device_status(self, listener_message=""):
+        device_id=""; age=None; saved=False
+        if self._device_last_received:
+            device_id,last_received=max(self._device_last_received.items(),key=lambda item:item[1])
+            age=max(0,int(time.monotonic()-last_received))
+            saved=self._device_saved_at.get(device_id,-1)>=last_received
+        text,message,active,error=device_status_presentation(
+            self._serial_state,device_id,age,self._device_freshness_seconds,saved,
+            self._device_save_errors.get(device_id,""),listener_message)
+        self.set_device_status(text,message,active,error)
+
     def handle_telemetry(self, payload):
+        device_id=""
         try:
             device_id=str(payload.get("deviceId", "")).strip()
             if not device_id: raise ValueError("Telemetry is missing deviceId.")
             status=normalize_device_status(payload.get("status"))
-            self.dashboard.update_live_telemetry(payload)
             now=time.monotonic()
+            self._device_last_received[device_id]=now
             if now-self._device_saved_at.get(device_id,0)>=5 or self._device_saved_state.get(device_id)!=status:
                 self.repo.apply_telemetry(device_id,payload.get("distanceCm"),payload.get("levelPercentage"),status)
                 self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
+                self._device_save_errors.pop(device_id,None)
+                self.dashboard.update_live_telemetry(payload)
                 self.dashboard.refresh(); self.alerts.refresh()
                 sensors=self.page_map.get("Sensors")
                 if isinstance(sensors,GenericPage): sensors.refresh()
+            self.refresh_device_status()
         except Exception as exc:
-            self.device_conn.setToolTip(f"Telemetry error: {exc}")
+            if device_id:
+                self._device_save_errors[device_id]=str(exc)
+            self.refresh_device_status()
 
     def stop_serial_worker(self):
         worker=getattr(self,"serial_worker",None)
         if worker and worker.isRunning(): worker.stop(); worker.wait(2500)
 
     def closeEvent(self, event):
-        self.stop_serial_worker(); super().closeEvent(event)
+        self.device_status_timer.stop(); self.stop_serial_worker(); super().closeEvent(event)
 
     def navigate(self,title):
         index=list(self.page_map).index(title); self.page_stack.setCurrentIndex(index); self.breadcrumb.setText(f"Operations  /  <b>{title}</b>")
