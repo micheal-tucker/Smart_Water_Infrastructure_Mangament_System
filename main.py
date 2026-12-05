@@ -12,6 +12,8 @@ import sys
 import math
 import json
 import time
+import re
+from collections import deque
 from pathlib import Path
 from xml.sax.saxutils import escape
 from abc import ABC, abstractmethod
@@ -50,10 +52,47 @@ def tank_status_to_device_status(value: str) -> str:
     return "NORMAL"
 
 
+def parse_telemetry_line(raw: bytes | str) -> dict:
+    """Extract and validate telemetry even when the board prefixes startup text."""
+    text = raw.decode("utf-8-sig", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("No JSON object found")
+    try:
+        payload = json.loads(text[start:end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValueError("Malformed telemetry JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Telemetry must be a JSON object")
+    device_id = str(payload.get("deviceId", "")).strip()
+    if not device_id:
+        raise ValueError("Telemetry is missing deviceId")
+    state = normalize_device_status(payload.get("status"))
+    result = {"deviceId": device_id, "status": state}
+    for key, minimum, maximum in (("distanceCm", 0.0, None), ("levelPercentage", 0.0, 100.0)):
+        value = payload.get(key)
+        if value is None and state == "SENSOR_ERROR":
+            result[key] = None
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be numeric")
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be numeric") from exc
+        if not math.isfinite(number) or number < minimum or (maximum is not None and number > maximum):
+            raise ValueError(f"Invalid {key}")
+        result[key] = number
+    if state != "SENSOR_ERROR" and (result["distanceCm"] is None or result["levelPercentage"] is None):
+        raise ValueError("Distance and level percentage are required")
+    result["validSamples"] = payload.get("validSamples")
+    return result
+
+
 class SerialWorker(QThread):
     """Read newline-delimited ESP32 JSON without blocking the UI."""
     telemetry_received = pyqtSignal(dict)
-    connection_changed = pyqtSignal(bool, str)
+    connection_changed = pyqtSignal(str, str)
 
     def __init__(self, port: str = "COM6", baudrate: int = 115200):
         super().__init__()
@@ -67,21 +106,20 @@ class SerialWorker(QThread):
         try:
             import serial
         except ImportError as exc:
-            self.connection_changed.emit(False, f"PySerial unavailable: {exc}")
+            self.connection_changed.emit("unavailable", f"PySerial unavailable: {exc}")
             return
         while not self._stop_requested:
             try:
                 with serial.Serial(self.port, self.baudrate, timeout=1) as connection:
-                    self.connection_changed.emit(True, f"Connected to {self.port}")
+                    self.connection_changed.emit("waiting", f"Port {self.port} opened; waiting for valid telemetry")
                     while not self._stop_requested:
                         raw = connection.readline()
                         if not raw:
                             continue
                         try:
-                            payload = json.loads(raw.decode("utf-8-sig").strip())
-                            if isinstance(payload, dict) and "deviceId" in payload and "status" in payload:
-                                self.telemetry_received.emit(payload)
-                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            payload = parse_telemetry_line(raw)
+                            self.telemetry_received.emit(payload)
+                        except (ValueError, TypeError):
                             continue  # Ignore ESP32 startup text and malformed lines.
             except Exception as exc:
                 details = str(exc)
@@ -89,7 +127,7 @@ class SerialWorker(QThread):
                 if isinstance(exc, PermissionError) or winerror == 5 or "access is denied" in details.casefold():
                     details = (f"{self.port} is busy or access is denied. Close SWIMS, Arduino Serial Monitor, "
                                "or any other program using this port, then reconnect.")
-                self.connection_changed.emit(False, details)
+                self.connection_changed.emit("disconnected", details)
                 for _ in range(20):
                     if self._stop_requested: break
                     time.sleep(0.1)
@@ -290,6 +328,9 @@ class AssetRepository(ABC):
     def apply_telemetry(self, device_id: str, distance_cm: Optional[float],
                         level_percentage: Optional[float], status: str) -> bool: ...
 
+    @abstractmethod
+    def level_history(self, limit: int = 120) -> list[tuple[datetime, float]]: ...
+
 
 class DemoRepository(AssetRepository):
     """Small in-memory dataset for an immediate, offline demo."""
@@ -316,6 +357,8 @@ class DemoRepository(AssetRepository):
         self._records = {key: [[i + 1, list(row)] for i, row in enumerate(rows)]
                          for key, rows in SEED_RECORDS.items()}
         self._next_record_id = {key: len(rows) + 1 for key, rows in SEED_RECORDS.items()}
+        self._telemetry_history = deque(maxlen=500)
+        self._last_reading = {}
 
     def tanks(self) -> list[WaterTank]: return self._tanks
     def communities(self) -> list[Community]: return self._communities
@@ -392,12 +435,22 @@ class DemoRepository(AssetRepository):
             tank.level = round(tank.capacity * percentage / 100)
             tank.status = {"NORMAL": "Normal", "LOW": "Warning", "CRITICAL": "Critical"}[state]
             sensor[3] = f"{distance:.1f} cm"
+            stamp = datetime.now()
+            self._telemetry_history.append((stamp, percentage))
+            self._last_reading[device_id] = stamp
         if state != previous:
-            self._alerts.insert(0, Alert(max((a.alert_id for a in self._alerts), default=0) + 1,
-                f"ESP32 {state.replace('_', ' ').lower()}", f"{tank.name} · {tank.community}",
-                "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Warning",
-                datetime.now().strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}."))
+            for alert in self._alerts:
+                if alert.tank.startswith(tank.name) and alert.title.startswith("ESP32 "):
+                    alert.resolved = True
+            if state != "NORMAL":
+                self._alerts.insert(0, Alert(max((a.alert_id for a in self._alerts), default=0) + 1,
+                    f"ESP32 {state.replace('_', ' ').lower()}", f"{tank.name} · {tank.community}",
+                    "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Warning",
+                    datetime.now().strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}."))
         return True
+
+    def level_history(self, limit=120):
+        return list(self._telemetry_history)[-max(0, int(limit)):]
 
 
 class PostgresRepository(AssetRepository):
@@ -701,10 +754,12 @@ class PostgresRepository(AssetRepository):
                             cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time) VALUES(%s,%s,%s,NOW())",
                                          (sensor_id, value, unit))
                 if state != previous:
-                    kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
-                    detail = f"Device {device_id} reported {state}."
-                    cur.execute("INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,NOW(),FALSE)",
-                                (tank_id, kind, detail))
+                    cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND resolved=FALSE AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')", (tank_id,))
+                    if state != "NORMAL":
+                        kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
+                        detail = f"Device {device_id} reported {state}."
+                        cur.execute("INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,NOW(),FALSE)",
+                                    (tank_id, kind, detail))
             if owns_transaction: self._db.commit()
             return True
         except Exception:
@@ -712,6 +767,13 @@ class PostgresRepository(AssetRepository):
             raise
         finally:
             if owns_transaction: self._db.autocommit = True
+
+    def level_history(self, limit=120):
+        with self._db.cursor() as cur:
+            cur.execute("""SELECT r.reading_time,r.reading_value FROM sensor_readings r
+                JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%' 
+                ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s""", (max(0, int(limit)),))
+            return list(reversed(cur.fetchall()))
 
 
 # --------------------------------- Styling ---------------------------------
