@@ -3,3 +3,4 @@ psycopg2-binary>=2.9,<3
 pyserial>=3.5,<4
 openpyxl>=3.1,<4
 reportlab>=4.2,<5
+Flask>=3.1,<4
