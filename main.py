@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import sys
 import math
+import json
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 from abc import ABC, abstractmethod
@@ -17,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -29,6 +31,65 @@ from PyQt6.QtWidgets import (
 
 
 # ------------------------------ Domain model ------------------------------
+def normalize_device_status(value: str) -> str:
+    state = str(value or "").strip().upper()
+    aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "LOW": "LOW", "LOW_WATER": "LOW",
+               "WARNING": "LOW", "CRITICAL": "CRITICAL", "EMPTY": "CRITICAL",
+               "ERROR": "SENSOR_ERROR", "FAULT": "SENSOR_ERROR",
+               "OFFLINE": "SENSOR_ERROR", "SENSOR_ERROR": "SENSOR_ERROR"}
+    if state not in aliases:
+        raise ValueError(f"Unsupported ESP32 status: {state or '(empty)'}")
+    return aliases[state]
+
+
+def tank_status_to_device_status(value: str) -> str:
+    state = str(value or "").strip().upper()
+    if state in {"CRITICAL", "EMPTY"}: return "CRITICAL"
+    if state in {"WARNING", "LOW", "LOW_WATER"}: return "LOW"
+    if state in {"FAULT", "SENSOR_ERROR", "OUT_OF_SERVICE"}: return "SENSOR_ERROR"
+    return "NORMAL"
+
+
+class SerialWorker(QThread):
+    """Read newline-delimited ESP32 JSON without blocking the UI."""
+    telemetry_received = pyqtSignal(dict)
+    connection_changed = pyqtSignal(bool, str)
+
+    def __init__(self, port: str = "COM6", baudrate: int = 115200):
+        super().__init__()
+        self.port, self.baudrate = port, baudrate
+        self._stop_requested = False
+
+    def stop(self):
+        self._stop_requested = True
+
+    def run(self):
+        try:
+            import serial
+        except ImportError as exc:
+            self.connection_changed.emit(False, f"PySerial unavailable: {exc}")
+            return
+        while not self._stop_requested:
+            try:
+                with serial.Serial(self.port, self.baudrate, timeout=1) as connection:
+                    self.connection_changed.emit(True, f"Connected to {self.port}")
+                    while not self._stop_requested:
+                        raw = connection.readline()
+                        if not raw:
+                            continue
+                        try:
+                            payload = json.loads(raw.decode("utf-8-sig").strip())
+                            if isinstance(payload, dict) and "deviceId" in payload and "status" in payload:
+                                self.telemetry_received.emit(payload)
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue  # Ignore ESP32 startup text and malformed lines.
+            except Exception as exc:
+                self.connection_changed.emit(False, f"{self.port}: {exc}")
+                for _ in range(20):
+                    if self._stop_requested: break
+                    time.sleep(0.1)
+
+
 class WaterAsset(ABC):
     """Abstract base class for infrastructure assets."""
 
@@ -220,6 +281,10 @@ class AssetRepository(ABC):
     @abstractmethod
     def delete_record(self, category: str, record_id: int) -> None: ...
 
+    @abstractmethod
+    def apply_telemetry(self, device_id: str, distance_cm: Optional[float],
+                        level_percentage: Optional[float], status: str) -> bool: ...
+
 
 class DemoRepository(AssetRepository):
     """Small in-memory dataset for an immediate, offline demo."""
@@ -304,6 +369,31 @@ class DemoRepository(AssetRepository):
     def delete_record(self, category: str, record_id: int) -> None:
         self._records[category] = [row for row in self._records.get(category, []) if row[0] != record_id]
 
+    def apply_telemetry(self, device_id, distance_cm, level_percentage, status):
+        state = normalize_device_status(status)
+        sensor = next((fields for _, fields in self._records.get("sensors", []) if fields[0] == device_id), None)
+        if sensor is None:
+            raise ValueError(f"Sensor {device_id} is not registered in SWIMS. Add it from the Sensors page.")
+        tank = next((item for item in self._tanks if item.name == sensor[2]), None)
+        if tank is None:
+            raise ValueError(f"Tank {sensor[2]} linked to {device_id} was not found.")
+        previous = tank_status_to_device_status(tank.status)
+        sensor[4] = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
+        if state != "SENSOR_ERROR":
+            percentage = float(level_percentage)
+            distance = float(distance_cm)
+            if not math.isfinite(percentage) or not 0 <= percentage <= 100 or not math.isfinite(distance) or distance < 0:
+                raise ValueError("Invalid sensor distance or water-level percentage.")
+            tank.level = round(tank.capacity * percentage / 100)
+            tank.status = {"NORMAL": "Normal", "LOW": "Warning", "CRITICAL": "Critical"}[state]
+            sensor[3] = f"{distance:.1f} cm"
+        if state != previous:
+            self._alerts.insert(0, Alert(max((a.alert_id for a in self._alerts), default=0) + 1,
+                f"ESP32 {state.replace('_', ' ').lower()}", f"{tank.name} · {tank.community}",
+                "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Warning",
+                datetime.now().strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}."))
+        return True
+
 
 class PostgresRepository(AssetRepository):
     """PostgreSQL implementation. Accepts a DSN or standard connection fields."""
@@ -338,6 +428,7 @@ class PostgresRepository(AssetRepository):
             missing=[f"{table}.{column}" for table,columns in required.items() for column in columns if column not in available.get(table,set())]
             if missing:
                 raise RuntimeError("The configured database does not match the SWIMS schema. Missing: " + ", ".join(missing))
+            self._sensor_reading_has_status = "status" in available.get("sensor_readings", set())
             # The brief tracks task status; the restored maintenance table did not include it.
             cur.execute("ALTER TABLE maintenance ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'Scheduled'")
 
@@ -368,7 +459,7 @@ class PostgresRepository(AssetRepository):
             result=[]
             for alert_id,kind,tank,stamp,detail,resolved in cur.fetchall():
                 normalized=kind.replace("_"," ").title(); upper=kind.upper()
-                severity="Critical" if any(word in upper for word in ("FAIL","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info"
+                severity="Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info"
                 result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved))
             return result
 
@@ -567,6 +658,56 @@ class PostgresRepository(AssetRepository):
         finally:
             if owns_transaction: self._db.autocommit=True
 
+    def apply_telemetry(self, device_id, distance_cm, level_percentage, status):
+        state = normalize_device_status(status)
+        distance = None if distance_cm is None else float(distance_cm)
+        percentage = None if level_percentage is None else float(level_percentage)
+        if distance is not None and (not math.isfinite(distance) or distance < 0):
+            raise ValueError("Invalid sensor distance.")
+        if state != "SENSOR_ERROR":
+            if distance is None or percentage is None or not math.isfinite(percentage):
+                raise ValueError("Valid distance and water-level percentage are required.")
+            percentage = max(0.0, min(percentage, 100.0))
+        owns_transaction = self._db.autocommit
+        if owns_transaction: self._db.autocommit = False
+        try:
+            with self._db.cursor() as cur:
+                cur.execute("""SELECT s.sensor_id,s.status,w.tank_id,w.tank_code,w.capacity_litres,
+                    w.current_level,w.status FROM sensors s JOIN water_tanks w USING(tank_id)
+                    WHERE s.sensor_code=%s FOR UPDATE OF s,w""", (device_id,))
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError(f"Sensor {device_id} is not registered in SWIMS. Add it from the Sensors page.")
+                sensor_id, old_sensor_status, tank_id, tank_code, capacity, old_level, old_tank_status = row
+                previous = "SENSOR_ERROR" if str(old_sensor_status).upper() in {"FAULT", "SENSOR_ERROR"} else tank_status_to_device_status(old_tank_status)
+                new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
+                cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
+                if state != "SENSOR_ERROR":
+                    tank_level = float(capacity) * percentage / 100
+                    tank_status = {"NORMAL": "ACTIVE", "LOW": "WARNING", "CRITICAL": "CRITICAL"}[state]
+                    cur.execute("UPDATE water_tanks SET current_level=%s,status=%s WHERE tank_id=%s",
+                                (tank_level, tank_status, tank_id))
+                    measurements = [(distance, "cm"), (percentage, "%")]
+                    for value, unit in measurements:
+                        if self._sensor_reading_has_status:
+                            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
+                                         (sensor_id, value, unit, new_sensor_status))
+                        else:
+                            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time) VALUES(%s,%s,%s,NOW())",
+                                         (sensor_id, value, unit))
+                if state != previous:
+                    kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
+                    detail = f"Device {device_id} reported {state}."
+                    cur.execute("INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,NOW(),FALSE)",
+                                (tank_id, kind, detail))
+            if owns_transaction: self._db.commit()
+            return True
+        except Exception:
+            if owns_transaction: self._db.rollback()
+            raise
+        finally:
+            if owns_transaction: self._db.autocommit = True
+
 
 # --------------------------------- Styling ---------------------------------
 PALETTE = {
@@ -759,6 +900,10 @@ class DashboardPage(QWidget):
         top = QHBoxLayout(); top.addWidget(section_heading(f"Welcome, {self.username} 👋", "Here’s what’s happening across your water network.")); top.addStretch()
         live = QLabel("●  LIVE SYSTEM"); live.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:10px;padding:8px 12px;font-size:11px;font-weight:700;"); top.addWidget(live,0,Qt.AlignmentFlag.AlignTop); root.addLayout(top)
         self.metrics = QGridLayout(); self.metrics.setSpacing(12); self.metrics.setContentsMargins(0,0,0,0); root.addLayout(self.metrics); self._metric_cards=[]
+        live_card=card(); live_layout=QHBoxLayout(live_card); live_layout.setContentsMargins(16,12,16,12)
+        live_layout.addWidget(label("ESP32 LIVE TELEMETRY","sectionTitle")); live_layout.addStretch()
+        self.live_reading=label("Waiting for ESP32 data...","muted"); self.live_reading.setStyleSheet("font-weight:700;color:#1687D9;")
+        live_layout.addWidget(self.live_reading); root.addWidget(live_card)
         specs = [("Communities", "communities", "◈", PALETTE["blue"]),("Water tanks", "tanks", "▤", PALETTE["aqua"]),("Water stored", "water", "≈", PALETTE["green"]),("Active alerts", "alerts", "!", PALETTE["orange"])]
         for title, key, icon, color in specs:
             frame=card(); lay=QVBoxLayout(frame); lay.setContentsMargins(16,14,16,14); lay.setSpacing(8)
@@ -796,6 +941,15 @@ class DashboardPage(QWidget):
             if w: w.deleteLater()
         for alert in [a for a in alerts if not a.resolved][:3]:
             row=QHBoxLayout(); dot=label("●"); color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]; dot.setStyleSheet(f"color:{color};"); row.addWidget(dot); col=QVBoxLayout(); col.addWidget(label(alert.title)); col.addWidget(label(f"{alert.tank}  ·  {alert.time}","muted")); row.addLayout(col,1); self.alert_list.addLayout(row)
+
+
+    def update_live_telemetry(self, payload):
+        device=payload.get("deviceId","Unknown device")
+        distance,percentage=payload.get("distanceCm"),payload.get("levelPercentage")
+        status=normalize_device_status(payload.get("status"))
+        distance_text=f"{float(distance):.1f} cm" if distance is not None else "Unavailable"
+        percentage_text=f"{float(percentage):.1f}%" if percentage is not None else "Unavailable"
+        self.live_reading.setText(f"{device}  |  {distance_text}  |  {percentage_text}  |  {status}")
 
 
 class TanksPage(QWidget):
@@ -1161,6 +1315,7 @@ class SwimsWindow(QMainWindow):
         sl.addStretch(); profile=QFrame(); profile.setStyleSheet("background:#1B3A53;border-radius:12px;"); pl=QHBoxLayout(profile); pl.setContentsMargins(10,10,10,10); avatar=QLabel(username[:2].upper()); avatar.setAlignment(Qt.AlignmentFlag.AlignCenter); avatar.setFixedSize(34,34); avatar.setStyleSheet("background:#2E607D;color:white;border-radius:17px;font-weight:700;"); pl.addWidget(avatar); ptxt=QVBoxLayout(); pn=QLabel(username); pn.setStyleSheet("color:white;font-size:11px;font-weight:600;"); pr=QLabel("System operator"); pr.setStyleSheet("color:#91A9BB;font-size:10px;"); ptxt.addWidget(pn); ptxt.addWidget(pr); pl.addLayout(ptxt); sl.addWidget(profile); outer.addWidget(sidebar)
         body=QWidget(); bl=QVBoxLayout(body); bl.setContentsMargins(27,20,27,20); bl.setSpacing(18)
         top=QHBoxLayout(); breadcrumb=QLabel("Operations  /  <b>Dashboard</b>"); breadcrumb.setStyleSheet("color:#8295A6;"); top.addWidget(breadcrumb); top.addStretch(); self.conn=QLabel("●  DEMO DATA" if demo else "●  POSTGRESQL CONNECTED"); self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.addWidget(self.conn); self.theme_button=QPushButton("◐  Dark mode"); self.theme_button.setCheckable(True); self.theme_button.toggled.connect(self.toggle_theme); top.addWidget(self.theme_button); bell=QPushButton("♧  3"); bell.clicked.connect(lambda:self.navigate("Alerts")); top.addWidget(bell); bl.addLayout(top)
+        self.device_conn=QLabel("ESP32 DISCONNECTED"); self.device_conn.setStyleSheet("color:#B7791F;background:#FFF4DE;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.insertWidget(2,self.device_conn)
         self.page_stack=QStackedWidget(); bl.addWidget(self.page_stack,1); outer.addWidget(body,1); self.breadcrumb=breadcrumb
         self.dashboard=DashboardPage(repo,username); self.dashboard.view_all_button.clicked.connect(lambda:self.navigate("Alerts")); self.tanks=TanksPage(repo,self.refresh_dashboard); self.alerts=AlertsPage(repo)
         profile=SettingsPage(self.toggle_theme,username,self.logout); self.settings=profile
@@ -1180,6 +1335,44 @@ class SwimsWindow(QMainWindow):
         footer=QHBoxLayout(); footer.addWidget(label("●  All systems operational  ·  Last sync 09:42:18","muted")); footer.addStretch(); footer.addWidget(label("SWIMS v1.0.0  ·  Water services dashboard","muted")); bl.addLayout(footer)
         self.navigate("Dashboard")
 
+        self._device_saved_at={}; self._device_saved_state={}
+        serial_port=os.environ.get("SWIMS_SERIAL_PORT","COM6").strip()
+        try: serial_baud=int(os.environ.get("SWIMS_SERIAL_BAUD","115200"))
+        except ValueError: serial_baud=115200
+        self.serial_worker=SerialWorker(serial_port,serial_baud)
+        self.serial_worker.telemetry_received.connect(self.handle_telemetry)
+        self.serial_worker.connection_changed.connect(self.handle_device_connection)
+        self.serial_worker.start()
+
+    def handle_device_connection(self, connected, message):
+        self.device_conn.setText("ESP32 CONNECTED" if connected else "ESP32 DISCONNECTED")
+        color="#14835F" if connected else "#B7791F"; background="#E5F6EF" if connected else "#FFF4DE"
+        self.device_conn.setStyleSheet(f"color:{color};background:{background};border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+        self.device_conn.setToolTip(message)
+
+    def handle_telemetry(self, payload):
+        try:
+            device_id=str(payload.get("deviceId", "")).strip()
+            if not device_id: raise ValueError("Telemetry is missing deviceId.")
+            status=normalize_device_status(payload.get("status"))
+            self.dashboard.update_live_telemetry(payload)
+            now=time.monotonic()
+            if now-self._device_saved_at.get(device_id,0)>=5 or self._device_saved_state.get(device_id)!=status:
+                self.repo.apply_telemetry(device_id,payload.get("distanceCm"),payload.get("levelPercentage"),status)
+                self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
+                self.dashboard.refresh(); self.alerts.refresh()
+                sensors=self.page_map.get("Sensors")
+                if isinstance(sensors,GenericPage): sensors.refresh()
+        except Exception as exc:
+            self.device_conn.setToolTip(f"Telemetry error: {exc}")
+
+    def stop_serial_worker(self):
+        worker=getattr(self,"serial_worker",None)
+        if worker and worker.isRunning(): worker.stop(); worker.wait(2500)
+
+    def closeEvent(self, event):
+        self.stop_serial_worker(); super().closeEvent(event)
+
     def navigate(self,title):
         index=list(self.page_map).index(title); self.page_stack.setCurrentIndex(index); self.breadcrumb.setText(f"Operations  /  <b>{title}</b>")
         for name,button in self.nav_buttons: button.setProperty("selected",name==title); button.style().unpolish(button); button.style().polish(button)
@@ -1190,6 +1383,7 @@ class SwimsWindow(QMainWindow):
         if isinstance(self.page_map[title],GenericPage): self.page_map[title].refresh()
         if title=="Reports": self.page_map[title].refresh()
     def logout(self):
+        self.stop_serial_worker()
         self.hide()
         login=LoginDialog()
         if login.exec()==QDialog.DialogCode.Accepted:
