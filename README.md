@@ -102,7 +102,7 @@ LICENSE          MIT license for this project
 
 ## Current scope
 
-SWIMS currently receives ESP32 telemetry over USB serial and stores readings when PostgreSQL is configured. The dashboard usage graph groups recorded `USAGE` transactions for the current database day and shows an empty state when there are no records. No Wi-Fi transport or ESP32 firmware is included in this repository. A Wi-Fi transport must wait until the device protocol and firmware are available for compatibility review. Production use would need secure user authentication, authorization, and audit logging.
+SWIMS currently receives ESP32 telemetry over USB serial and stores readings when PostgreSQL is configured. The dashboard usage graph groups recorded `USAGE` transactions for today (PostgreSQL uses its `CURRENT_DATE`) and shows an empty state when there are no records. No Wi-Fi transport or ESP32 firmware is included in this repository. A Wi-Fi transport must wait until the device protocol and firmware are available for compatibility review. Production use would need secure user authentication, authorization, and audit logging.
 
 ## Contributing
 
