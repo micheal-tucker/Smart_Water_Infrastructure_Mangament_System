@@ -1,6 +1,6 @@
 import os
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -43,6 +43,38 @@ class DashboardLiveDataTests(unittest.TestCase):
         page = main.DashboardPage(main.DemoRepository(), "Test operator")
 
         self.assertEqual(page.maintenance_list.count(), 2)
+
+    def test_dashboard_shows_last_persisted_telemetry_as_stale_after_restart(self):
+        repository=main.DemoRepository()
+        tank=repository.tanks()[0]
+        tank.telemetry_device_id="GUMA-DEVICE-001"
+        tank.telemetry_distance_cm=16.8
+        tank.telemetry_level_percentage=0.0
+        tank.telemetry_status="CRITICAL"
+        tank.telemetry_received_at=datetime.now(timezone.utc)-timedelta(hours=1)
+
+        page=main.DashboardPage(repository,"Test operator")
+
+        self.assertIn("Last saved reading",page.live_reading.text())
+        self.assertIn("16.8 cm",page.live_reading.text())
+        self.assertIn("0.0%",page.live_reading.text())
+        self.assertIn("STALE",page.live_reading.text())
+        self.assertIn("persisted at",page.live_details.text())
+
+    def test_tank_management_shows_persisted_sensor_snapshot_and_staleness(self):
+        repository=main.DemoRepository()
+        tank=repository.tanks()[0]
+        tank.telemetry_device_id="GUMA-DEVICE-001"
+        tank.telemetry_distance_cm=16.8
+        tank.telemetry_level_percentage=0.0
+        tank.telemetry_status="CRITICAL"
+        tank.telemetry_received_at=datetime.now(timezone.utc)-timedelta(hours=1)
+
+        page=main.TanksPage(repository,lambda:None)
+        rows=[widget.text() for widget in page.findChildren(QLabel)
+              if widget.objectName()=="liveSensorReading"]
+
+        self.assertTrue(any("16.8 cm" in value and "0.0%" in value and "STALE" in value for value in rows))
 
     def test_telemetry_refresh_skips_unrelated_dashboard_queries(self):
         repository = main.DemoRepository()

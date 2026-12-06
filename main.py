@@ -424,10 +424,20 @@ class WaterTank(WaterAsset):
 
     def __init__(self, asset_id: int, code: str, community: str, capacity: float,
                  level: float, flow: float, valve: str, status: str,
-                 updated: str = "Just now", installed: str = ""):
+                 updated: str = "Just now", installed: str = "",
+                 telemetry_device_id: Optional[str] = None,
+                 telemetry_distance_cm: Optional[float] = None,
+                 telemetry_level_percentage: Optional[float] = None,
+                 telemetry_status: Optional[str] = None,
+                 telemetry_received_at: Optional[datetime] = None):
         super().__init__(asset_id, code, community, status)
         self._capacity, self._level = capacity, level
         self.flow, self.valve, self.updated, self.installed = flow, valve, updated, installed
+        self.telemetry_device_id=telemetry_device_id
+        self.telemetry_distance_cm=telemetry_distance_cm
+        self.telemetry_level_percentage=telemetry_level_percentage
+        self.telemetry_status=telemetry_status
+        self.telemetry_received_at=telemetry_received_at
 
     @property
     def capacity(self) -> int:
@@ -901,11 +911,21 @@ class PostgresRepository(AssetRepository):
                     WHERE s.tank_id=w.tank_id AND LOWER(s.sensor_type)='flow' ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT 1),0),
                 COALESCE((SELECT v.valve_status FROM valves v WHERE v.tank_id=w.tank_id LIMIT 1),'UNKNOWN'),
                 w.status,COALESCE((SELECT TO_CHAR(MAX(r.reading_time),'HH24:MI') FROM sensor_readings r
-                    JOIN sensors s USING(sensor_id) WHERE s.tank_id=w.tank_id),'—'),w.installation_date
-                FROM water_tanks w JOIN communities c USING(community_id) ORDER BY w.tank_code""")
+                    JOIN sensors s USING(sensor_id) WHERE s.tank_id=w.tank_id),'?'),w.installation_date,
+                latest.sensor_code,latest.distance_cm,latest.level_percentage,latest.device_status,latest.received_at
+                FROM water_tanks w JOIN communities c USING(community_id)
+                LEFT JOIN LATERAL (
+                    SELECT s.sensor_code,t.distance_cm,t.level_percentage,t.device_status,t.received_at
+                    FROM sensors s JOIN sensor_telemetry t USING(sensor_id)
+                    WHERE s.tank_id=w.tank_id
+                    ORDER BY t.received_at DESC,t.id DESC LIMIT 1
+                ) latest ON TRUE
+                ORDER BY w.tank_code""")
             return [WaterTank(i,code,community,float(capacity),float(level),float(flow),valve,status,updated,
-                              installed.isoformat() if installed else "")
-                    for i,code,community,capacity,level,flow,valve,status,updated,installed in cur.fetchall()]
+                              installed.isoformat() if installed else "",telemetry_device,distance,
+                              float(percentage) if percentage is not None else None,device_status,received_at)
+                    for i,code,community,capacity,level,flow,valve,status,updated,installed,
+                        telemetry_device,distance,percentage,device_status,received_at in cur.fetchall()]
 
     def communities(self) -> list[Community]:
         with self._db.cursor() as cur:
@@ -1619,6 +1639,11 @@ class DashboardPage(QWidget):
         for target,color,count in zip(self.level_legend,("Healthy","Needs attention","Critical"),counts): target.setText(f"{color} · {count}")
         sensors=self.repo.records("sensors") if include_non_telemetry else getattr(self,"_sensor_records",[])
         if include_non_telemetry: self._sensor_records=sensors
+        if self._live_received_monotonic is None:
+            latest=max((tank for tank in tanks if tank.telemetry_received_at is not None),
+                       key=lambda tank:tank.telemetry_received_at,default=None)
+            if latest is not None:
+                self._show_persisted_telemetry(latest)
         online=sum(len(fields)>4 and fields[4].strip().upper() in {"ACTIVE","ONLINE","NORMAL"} for _,fields in sensors)
         values={"communities":str(len(communities)),"tanks":str(len(tanks)),"sensors":str(len(sensors)),
                 "online":str(online),"alerts":str(len(AlertsPage._group_active([a for a in alerts if not a.resolved]))),
@@ -1648,6 +1673,23 @@ class DashboardPage(QWidget):
         tank_code=next((fields[2] for _,fields in getattr(self,"_sensor_records",[]) if fields and fields[0]==device and len(fields)>2),"Unlinked tank")
         received=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
         self._live_received_text=received; self._live_tank_code=tank_code; self._database_save_text="pending commit"
+        self._render_live_details()
+
+    def _show_persisted_telemetry(self,tank):
+        received_at=tank.telemetry_received_at
+        now=datetime.now(received_at.tzinfo)
+        age=max(0,(now-received_at).total_seconds())
+        try: freshness=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
+        except ValueError: freshness=60
+        state=tank.telemetry_status or "UNKNOWN"
+        distance="Unavailable" if tank.telemetry_distance_cm is None else f"{float(tank.telemetry_distance_cm):.1f} cm"
+        percentage="Unavailable" if tank.telemetry_level_percentage is None else f"{float(tank.telemetry_level_percentage):.1f}%"
+        stale=" · STALE" if age>freshness else ""
+        saved=received_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        self.live_reading.setText(f"Last saved reading · {tank.telemetry_device_id}  |  {distance}  |  {percentage}  |  {state}{stale}")
+        self._live_received_text=saved
+        self._live_tank_code=tank.name
+        self._database_save_text=f"persisted at {saved}"
         self._render_live_details()
 
     def update_live_persistence(self, saved, error=""):
@@ -1685,7 +1727,8 @@ class TanksPage(QWidget):
         device_id=str(payload.get("deviceId","")).strip()
         if device_id:
             self._live_telemetry[device_id]={"status":normalize_device_status(payload.get("status")),
-                "distance":payload.get("distanceCm"),"percentage":payload.get("levelPercentage")}
+                "distance":payload.get("distanceCm"),"percentage":payload.get("levelPercentage"),
+                "received_at":datetime.now().astimezone(),"persisted":False}
 
     @staticmethod
     def _style_level_bar(level_bar):
@@ -1696,7 +1739,13 @@ class TanksPage(QWidget):
         all_tanks=self.repo.tanks() if all_tanks is None else all_tanks
         query=self.search.text().lower(); community=self.filter.currentText(); tanks=[t for t in all_tanks if (not query or query in t.name.lower() or query in t.community.lower()) and (community=="All communities" or t.community==community)]
         sensor_tanks={fields[0]:fields[2] for _,fields in self.repo.records("sensors") if len(fields)>2}
-        live_by_tank={sensor_tanks[device]:reading for device,reading in self._live_telemetry.items() if device in sensor_tanks}
+        live_by_tank={t.name:{"status":t.telemetry_status,"distance":t.telemetry_distance_cm,
+            "percentage":t.telemetry_level_percentage,"received_at":t.telemetry_received_at,"persisted":True}
+            for t in all_tanks if t.telemetry_received_at is not None}
+        live_by_tank.update({sensor_tanks[device]:reading for device,reading in self._live_telemetry.items()
+                             if device in sensor_tanks})
+        try: freshness_seconds=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
+        except ValueError: freshness_seconds=60
         average=round(sum(t.percentage for t in all_tanks)/len(all_tanks)) if all_tanks else 0
         for widget,value in zip(self.summary_values,(f"{len(all_tanks):02d} tanks",f"{average}% average",f"{sum(t.health=='Critical' for t in all_tanks):02d} critical")): widget.setText(value)
         self.table.setRowCount(len(tanks))
@@ -1713,6 +1762,11 @@ class TanksPage(QWidget):
             else:
                 distance_text=f" · {float(live['distance']):.1f} cm" if live["distance"] is not None else ""
                 live_text=f"ESP32: {float(live['percentage']):.1f}%{distance_text} · {live['status']}"
+            if live is not None and live.get("persisted") and live.get("received_at") is not None:
+                received_at=live["received_at"]
+                age=max(0,(datetime.now(received_at.tzinfo)-received_at).total_seconds())
+                live_text+=f" · Last saved {received_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}"
+                if age>freshness_seconds: live_text+=" · STALE"
             sensor_level=label(live_text,"muted"); sensor_level.setObjectName("liveSensorReading"); bl.addWidget(sensor_level); self.table.setCellWidget(r,1,bar)
             self.table.setItem(r,2,QTableWidgetItem(f"{format_litres(t.capacity)} L")); self.table.setItem(r,3,QTableWidgetItem(f"{t.flow:g} L/min")); self.table.setItem(r,4,QTableWidgetItem("●  "+t.valve))
             badge=QLabel("  "+t.status.replace("_"," ").title()+"  "); color=PALETTE["green"] if t.health=="Normal" else PALETTE["orange"] if t.health=="Warning" else PALETTE["red"]; badge.setStyleSheet(f"color:{color};background:#18{color[1:]};border-radius:8px;padding:5px;font-weight:600;"); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); self.table.setCellWidget(r,5,badge)
