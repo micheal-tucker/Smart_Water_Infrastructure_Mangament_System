@@ -1048,7 +1048,9 @@ class PostgresRepository(AssetRepository):
                 previous = "SENSOR_ERROR" if str(old_sensor_status).upper() in {"FAULT", "SENSOR_ERROR"} else tank_status_to_device_status(old_tank_status)
                 new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
                 cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
-                cur.execute("UPDATE alerts SET resolved=TRUE WHERE sensor_id=%s AND resolved=FALSE AND alert_type='DEVICE_STALE'",(sensor_id,))
+                cur.execute("""UPDATE alerts SET resolved=TRUE
+                    WHERE tank_id=%s AND resolved=FALSE AND alert_type='DEVICE_STALE'
+                      AND alert_message LIKE %s""",(tank_id,f"No telemetry from {device_id} since %"))
                 if state == "SENSOR_ERROR":
                     cur.execute("UPDATE water_tanks SET status='SENSOR_ERROR' WHERE tank_id=%s",(tank_id,))
                 try:
@@ -1076,14 +1078,19 @@ class PostgresRepository(AssetRepository):
                             cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
                                         (sensor_id,value,unit,new_sensor_status))
                 if state != previous:
-                    cur.execute("UPDATE alerts SET resolved=TRUE WHERE sensor_id=%s AND resolved=FALSE AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')", (sensor_id,))
+                    cur.execute("""UPDATE alerts SET resolved=TRUE
+                        WHERE tank_id=%s AND resolved=FALSE
+                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')
+                          AND alert_message LIKE %s""",(tank_id,f"Device {device_id} reported %"))
                     if state != "NORMAL":
                         kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
-                        detail = (f"Device {device_id} reported {state}. Sensor ID: {sensor_id}; tank: {tank_code}; "
-                                  f"distance: {distance if distance is not None else 'unavailable'} cm; "
+                        condition="measurement failure" if state=="SENSOR_ERROR" else f"{state} water level"
+                        detail = (f"Device {device_id} reported {condition} for tank {tank_code}. "
+                                  f"Sensor ID: {sensor_id}; distance: {distance if distance is not None else 'unavailable'} cm; "
                                   f"level: {percentage if percentage is not None else 'unavailable'}%; valid samples: {samples}.")
-                        cur.execute("INSERT INTO alerts(tank_id,sensor_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,%s,%s,NOW(),FALSE)",
-                                    (tank_id, sensor_id, kind, detail))
+                        cur.execute("""INSERT INTO alerts
+                            (tank_id,alert_type,alert_message,alert_date,resolved)
+                            VALUES(%s,%s,%s,NOW(),FALSE)""",(tank_id,kind,detail))
             if owns_transaction: self._db.commit()
             return True
         except Exception:
@@ -1118,12 +1125,15 @@ class PostgresRepository(AssetRepository):
                     current_last=cur.fetchone()[0]
                     if current_last is None or (datetime.now(current_last.tzinfo)-current_last).total_seconds() <= threshold:
                         continue
-                    cur.execute("SELECT 1 FROM alerts WHERE sensor_id=%s AND alert_type='DEVICE_STALE' AND resolved=FALSE LIMIT 1 FOR UPDATE",(sensor_id,))
+                    cur.execute("""SELECT 1 FROM alerts WHERE tank_id=%s AND alert_type='DEVICE_STALE'
+                        AND resolved=FALSE AND alert_message LIKE %s LIMIT 1 FOR UPDATE""",
+                        (tank_id,f"No telemetry from {device_code} since %"))
                     if cur.fetchone(): continue
                     cur.execute("UPDATE sensors SET status='STALE' WHERE sensor_id=%s",(sensor_id,))
                     cur.execute("UPDATE water_tanks SET status='DEVICE_STALE' WHERE tank_id=%s",(tank_id,))
                     detail=f"No telemetry from {device_code} since {last_received.isoformat()}; tank {tank_code}, community {community}."
-                    cur.execute("INSERT INTO alerts(tank_id,sensor_id,alert_type,alert_message,alert_date,resolved) VALUES(%s,%s,'DEVICE_STALE',%s,NOW(),FALSE)",(tank_id,sensor_id,detail))
+                    cur.execute("""INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved)
+                        VALUES(%s,'DEVICE_STALE',%s,NOW(),FALSE)""",(tank_id,detail))
                 cur.execute("SELECT COUNT(*) FROM alerts WHERE alert_type='DEVICE_STALE' AND resolved=FALSE")
                 count=cur.fetchone()[0]
             if owns_transaction: self._db.commit()

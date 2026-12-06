@@ -1,6 +1,6 @@
 import json
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import main
@@ -17,12 +17,21 @@ class FakeTelemetryCursor:
 
     def execute(self,sql,params=None):
         self.connection.calls.append((sql,params))
-        if "SELECT sensor_id,status,tank_id FROM sensors" in sql:
+        if "SELECT s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name" in sql:
+            self.rows=self.connection.stale_rows
+            self.result=None
+        elif "SELECT MAX(received_at) FROM sensor_telemetry" in sql:
+            self.result=(self.connection.last_received,)
+        elif "SELECT COUNT(*) FROM alerts WHERE alert_type='DEVICE_STALE'" in sql:
+            self.result=(sum(a["kind"]=="DEVICE_STALE" and not a["resolved"] for a in self.connection.alerts),)
+        elif "SELECT sensor_id,status,tank_id FROM sensors" in sql:
             self.result=(self.connection.sensor_id,self.connection.sensor_status,self.connection.tank_id) if self.connection.registered else None
         elif "SELECT tank_code,capacity_litres,current_level,status FROM water_tanks" in sql:
             self.result=(self.connection.tank_code,25000,10000,self.connection.tank_status) if self.connection.tank_exists else None
         elif "SELECT MAX(reading_time)" in sql:
             self.result=(None,)
+        elif sql.startswith("UPDATE sensors SET status='STALE'"):
+            self.connection.sensor_status="STALE"
         elif sql.startswith("UPDATE sensors SET status="):
             self.connection.sensor_status=params[0]
         elif sql.startswith("UPDATE water_tanks SET status=%s"):
@@ -31,26 +40,37 @@ class FakeTelemetryCursor:
             self.connection.tank_status="SENSOR_ERROR"
         elif sql.startswith("UPDATE alerts SET resolved=TRUE"):
             for alert in self.connection.alerts:
-                if alert["sensor_id"]==params[0] and not alert["resolved"]:
+                message_pattern=params[1].replace("%","")
+                if alert["tank_id"]==params[0] and not alert["resolved"] and message_pattern in alert["message"]:
                     if "DEVICE_STALE" in sql and alert["kind"]=="DEVICE_STALE": alert["resolved"]=True
                     if "IN ('SENSOR_ERROR'" in sql and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL"}: alert["resolved"]=True
+        elif sql.startswith("SELECT 1 FROM alerts WHERE tank_id="):
+            message_pattern=params[1].replace("%","")
+            self.result=(1,) if any(a["tank_id"]==params[0] and a["kind"]=="DEVICE_STALE" and not a["resolved"] and message_pattern in a["message"] for a in self.connection.alerts) else None
         elif sql.startswith("INSERT INTO sensor_telemetry"):
             self.connection.telemetry.append(params)
         elif sql.startswith("INSERT INTO alerts"):
-            self.connection.alerts.append({"tank_id":params[0],"sensor_id":params[1],"kind":params[2],"detail":params[3],"resolved":False})
+            if self.connection.fail_on_alert_insert:
+                raise RuntimeError("simulated alert insert failure")
+            if "DEVICE_STALE" in sql:
+                tank_id,kind,message=params[0],"DEVICE_STALE",params[1]
+            else:
+                tank_id,kind,message=params
+            self.connection.alerts.append({"tank_id":tank_id,"kind":kind,"message":message,"resolved":False})
         self.connection.last_result=self.result
 
     def fetchone(self): return self.result
+    def fetchall(self): return getattr(self,"rows",[])
 
 
 class FakeTelemetryConnection:
     def __init__(self):
         self.autocommit=True
-        self.sensor_id=314
+        self.sensor_id=14
         self.sensor_code="GUMA-DEVICE-001"
         self.sensor_status="ACTIVE"
-        self.tank_id=27
-        self.tank_code="TNK-027"
+        self.tank_id=16
+        self.tank_code="GUMA-TANK-001"
         self.tank_status="ACTIVE"
         self.registered=True
         self.tank_exists=True
@@ -61,6 +81,9 @@ class FakeTelemetryConnection:
         self.rollbacks=0
         self.last_result=None
         self.fail_commit=False
+        self.fail_on_alert_insert=False
+        self.stale_rows=[]
+        self.last_received=datetime.now(timezone.utc)-timedelta(seconds=120)
 
     def cursor(self): return FakeTelemetryCursor(self)
     def commit(self):
@@ -96,8 +119,8 @@ class TelemetryTests(unittest.TestCase):
         sensor_lookup=next(call for call in connection.calls if "FROM sensors WHERE sensor_code=%s" in call[0])
         self.assertEqual(sensor_lookup[1],("GUMA-DEVICE-001",))
         tank_lookup=next(call for call in connection.calls if "FROM water_tanks WHERE tank_id=%s" in call[0])
-        self.assertEqual(tank_lookup[1],(27,))
-        self.assertEqual(params[0],314)
+        self.assertEqual(tank_lookup[1],(16,))
+        self.assertEqual(params[0],14)
         self.assertIsInstance(params[0],int)
         self.assertEqual(params[1],"GUMA-DEVICE-001")
         self.assertEqual(params[2],"2026-12-06T12:34:56Z")
@@ -110,7 +133,8 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(json.loads(params[8].dumps(params[8].adapted)),original)
         self.assertEqual(connection.commits,1)
         self.assertTrue(connection.autocommit)
-        self.assertIn("Sensor ID: 314; tank: TNK-027",connection.alerts[0]["detail"])
+        self.assertIn("Sensor ID: 14",connection.alerts[0]["message"])
+        self.assertIn("GUMA-TANK-001",connection.alerts[0]["message"])
 
     def test_postgres_sensor_error_keeps_null_measurements_and_commits(self):
         connection=FakeTelemetryConnection()
@@ -121,7 +145,7 @@ class TelemetryTests(unittest.TestCase):
         repository.ingest_telemetry({**payload,"_rawPayload":payload})
 
         _,params=next(call for call in connection.calls if call[0].startswith("INSERT INTO sensor_telemetry"))
-        self.assertEqual(params[0],314)
+        self.assertEqual(params[0],14)
         self.assertEqual(params[1],"GUMA-DEVICE-001")
         self.assertIsNone(params[3])
         self.assertIsNone(params[4])
@@ -134,25 +158,34 @@ class TelemetryTests(unittest.TestCase):
     def test_postgres_status_transitions_create_and_resolve_deduplicated_alerts(self):
         connection=FakeTelemetryConnection()
         repository=self.postgres_repository(connection)
+        connection.alerts.append({"tank_id":16,"kind":"WATER_LEVEL_CRITICAL",
+            "message":"Operator investigation required; manually created alert.","resolved":False})
         def send(status,level=35.0):
             payload={"deviceId":"GUMA-DEVICE-001","distanceCm":10.0,"levelPercentage":level,
                      "validSamples":7,"status":status}
             return repository.ingest_telemetry({**payload,"_rawPayload":payload})
 
         send("LOW"); send("LOW")
-        active=[a["kind"] for a in connection.alerts if not a["resolved"]]
+        active=[a["kind"] for a in connection.alerts if not a["resolved"] and a["message"].startswith("Device GUMA-DEVICE-001")]
         self.assertEqual(active,["WATER_LEVEL_LOW"])
         send("CRITICAL",0.0); send("CRITICAL",0.0)
-        active=[a["kind"] for a in connection.alerts if not a["resolved"]]
+        active=[a["kind"] for a in connection.alerts if not a["resolved"] and a["message"].startswith("Device GUMA-DEVICE-001")]
         self.assertEqual(active,["WATER_LEVEL_CRITICAL"])
         error={"deviceId":"GUMA-DEVICE-001","distanceCm":None,"levelPercentage":None,
                "validSamples":0,"status":"SENSOR_ERROR"}
         repository.ingest_telemetry({**error,"_rawPayload":error})
         repository.ingest_telemetry({**error,"_rawPayload":error})
-        active=[a["kind"] for a in connection.alerts if not a["resolved"]]
+        active=[a["kind"] for a in connection.alerts if not a["resolved"] and a["message"].startswith("Device GUMA-DEVICE-001")]
         self.assertEqual(active,["SENSOR_ERROR"])
         send("NORMAL",50.0)
-        self.assertEqual([a["kind"] for a in connection.alerts if not a["resolved"]],[])
+        self.assertEqual([a["kind"] for a in connection.alerts if not a["resolved"] and a["message"].startswith("Device GUMA-DEVICE-001")],[])
+        self.assertFalse(connection.alerts[0]["resolved"])
+        alert_sql=[(sql,params) for sql,params in connection.calls if "alerts" in sql.casefold()]
+        self.assertTrue(alert_sql)
+        for sql,_ in alert_sql: self.assertNotIn("sensor_id",sql.casefold())
+        alert_inserts=[(sql,params) for sql,params in alert_sql if sql.lstrip().startswith("INSERT")]
+        self.assertTrue(all("tank_id,alert_type,alert_message,alert_date,resolved" in sql for sql,_ in alert_inserts))
+        self.assertTrue(all(params[0]==16 for _,params in alert_inserts))
         self.assertEqual(connection.commits,7)
 
     def test_postgres_unregistered_sensor_rolls_back_with_actionable_error(self):
@@ -168,6 +201,23 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(connection.rollbacks,1)
         self.assertEqual(connection.telemetry,[])
 
+    def test_postgres_stale_alert_uses_tank_id_and_deduplicates(self):
+        connection=FakeTelemetryConnection()
+        connection.stale_rows=[(14,"GUMA-DEVICE-001",16,"GUMA-TANK-001","GUMA COMMUNITY",connection.last_received)]
+        repository=self.postgres_repository(connection)
+
+        self.assertEqual(repository.mark_stale_devices(60),1)
+        self.assertEqual(repository.mark_stale_devices(60),1)
+
+        stale=[a for a in connection.alerts if a["kind"]=="DEVICE_STALE" and not a["resolved"]]
+        self.assertEqual(len(stale),1)
+        self.assertEqual(stale[0]["tank_id"],16)
+        self.assertIn("GUMA-DEVICE-001",stale[0]["message"])
+        alert_sql=[sql for sql,_ in connection.calls if "alerts" in sql.casefold()]
+        self.assertTrue(alert_sql)
+        self.assertTrue(all("sensor_id" not in sql.casefold() for sql in alert_sql))
+        self.assertEqual(connection.commits,2)
+
     def test_postgres_missing_tank_and_commit_failure_do_not_report_saved(self):
         connection=FakeTelemetryConnection(); connection.tank_exists=False
         repository=self.postgres_repository(connection)
@@ -182,6 +232,20 @@ class TelemetryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"commit failure"):
             repository.ingest_telemetry(payload)
         self.assertEqual(connection.commits,1)
+        self.assertEqual(connection.rollbacks,1)
+
+    def test_failure_after_telemetry_insert_rolls_back_the_transaction(self):
+        connection=FakeTelemetryConnection(); connection.fail_on_alert_insert=True
+        repository=self.postgres_repository(connection)
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":8.0,"levelPercentage":10.0,
+                 "validSamples":7,"status":"CRITICAL"}
+
+        with self.assertRaisesRegex(RuntimeError,"alert insert failure"):
+            repository.ingest_telemetry({**payload,"_rawPayload":payload})
+
+        self.assertTrue(any(sql.startswith("INSERT INTO sensor_telemetry") for sql,_ in connection.calls))
+        self.assertTrue(any(sql.startswith("INSERT INTO alerts") for sql,_ in connection.calls))
+        self.assertEqual(connection.commits,0)
         self.assertEqual(connection.rollbacks,1)
 
     def test_parser_accepts_json_after_device_startup_text(self):
