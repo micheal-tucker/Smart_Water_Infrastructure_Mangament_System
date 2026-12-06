@@ -42,7 +42,7 @@ SELECT alert_type, resolved, COUNT(*) FROM public.alerts GROUP BY alert_type, re
 
 -- 6. Check whether old text identifiers matched a registered sensor during migration.
 -- This query assumes migration 001 has been applied.
-SELECT id, device_code, sensor_id, received_at
+SELECT id, device_id, sensor_id, received_at
 FROM public.sensor_telemetry
 WHERE sensor_id IS NULL
 ORDER BY received_at, id;

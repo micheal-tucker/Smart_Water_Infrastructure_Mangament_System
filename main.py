@@ -187,7 +187,7 @@ def telemetry_error_diagnostic(exc: Exception) -> dict[str, str]:
         category="database_data_validation"
     elif sqlstate.startswith("08") or kind in {"OperationalError","InterfaceError","ConnectionError","TimeoutError"}:
         category="postgres_connection"
-    elif sqlstate.startswith("40"):
+    elif sqlstate.startswith("40") or "commit" in lower or "transaction" in lower:
         category="transaction_failure"
     elif "json" in lower or kind in {"TypeError","UnicodeEncodeError"}:
         category="json_serialization"
@@ -199,7 +199,7 @@ def telemetry_error_diagnostic(exc: Exception) -> dict[str, str]:
         category="persistence_error"
     actions={
         "device_registration":"Register this device code in Sensors and link it to its actual tank; do not enter a fabricated reading.",
-        "postgres_schema_mismatch":"Run docs/telemetry-diagnostics.sql. If the table still has sensor_id VARCHAR(100), review migration 001 and its backup/rollback instructions.",
+        "postgres_schema_mismatch":"Run docs/telemetry-diagnostics.sql. The current application expects sensor_telemetry.sensor_id as the internal integer key and sensor_telemetry.device_id as the ESP32 code.",
         "foreign_key_violation":"Check that the sensor and linked tank exist and that their database keys are valid.",
         "database_data_validation":"Check telemetry field types, ranges, and database constraints.",
         "json_serialization":"Check that the original telemetry payload contains valid JSON values.",
@@ -1033,13 +1033,18 @@ class PostgresRepository(AssetRepository):
         if owns_transaction: self._db.autocommit = False
         try:
             with self._db.cursor() as cur:
-                cur.execute("""SELECT s.sensor_id,s.status,w.tank_id,w.tank_code,w.capacity_litres,
-                    w.current_level,w.status FROM sensors s JOIN water_tanks w USING(tank_id)
-                    WHERE s.sensor_code=%s FOR UPDATE OF s,w""", (device_id,))
+                cur.execute("SELECT sensor_id,status,tank_id FROM sensors WHERE sensor_code=%s FOR UPDATE", (device_id,))
                 row = cur.fetchone()
                 if not row:
                     raise ValueError(f"Sensor {device_id} is not registered in SWIMS. Add it from the Sensors page.")
-                sensor_id, old_sensor_status, tank_id, tank_code, capacity, old_level, old_tank_status = row
+                sensor_id, old_sensor_status, tank_id = row
+                if tank_id is None:
+                    raise ValueError(f"Sensor {device_id} is registered but is not linked to a valid tank.")
+                cur.execute("SELECT tank_code,capacity_litres,current_level,status FROM water_tanks WHERE tank_id=%s FOR UPDATE",(tank_id,))
+                tank=cur.fetchone()
+                if not tank:
+                    raise ValueError(f"Sensor {device_id} references missing tank ID {tank_id}.")
+                tank_code, capacity, old_level, old_tank_status = tank
                 previous = "SENSOR_ERROR" if str(old_sensor_status).upper() in {"FAULT", "SENSOR_ERROR"} else tank_status_to_device_status(old_tank_status)
                 new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
                 cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
@@ -1054,7 +1059,7 @@ class PostgresRepository(AssetRepository):
                 device_timestamp=original.get("deviceTimestamp",original.get("timestamp"))
                 sequence_number=original.get("sequenceNumber",original.get("sequence"))
                 cur.execute("""INSERT INTO sensor_telemetry
-                    (sensor_id,device_code,received_at,device_timestamp,distance_cm,level_percentage,
+                    (sensor_id,device_id,received_at,device_timestamp,distance_cm,level_percentage,
                      device_status,valid_samples,sequence_number,raw_payload)
                     VALUES(%s,%s,NOW(),%s,%s,%s,%s,%s,%s,%s)""",
                     (sensor_id,device_id,device_timestamp,distance,percentage,state,samples,sequence_number,raw_json))
