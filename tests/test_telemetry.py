@@ -47,13 +47,13 @@ class FakeTelemetryCursor:
                 return
             for alert in self.connection.alerts:
                 if alert["tank_id"]!=params[0] or alert["resolved"]: continue
-                if "alert_message='Tank level below 35%'" in sql:
-                    if alert["kind"]=="LOW_WATER" and alert["message"]=="Tank level below 35%": alert["resolved"]=True
+                if "alert_message=%s" in sql:
+                    if alert["kind"]=="LOW_WATER" and alert["message"]==params[1]: alert["resolved"]=True
                 elif "DEVICE_STALE" in sql and alert["kind"]=="DEVICE_STALE":
                     if params[1].replace("%","") in alert["message"]: alert["resolved"]=True
                 elif "IN ('SENSOR_ERROR'" in sql:
                     pattern=params[-1].replace("%","")
-                    if pattern in alert["message"] and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL"}:
+                    if pattern in alert["message"] and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL","WATER_LEVEL_FULL"}:
                         excluded=params[1] if "alert_type<>%s" in sql else None
                         if alert["kind"]!=excluded: alert["resolved"]=True
         elif sql.startswith("SELECT alert_id FROM alerts WHERE tank_id="):
@@ -141,6 +141,31 @@ class TelemetryTests(unittest.TestCase):
         self.assertTrue(repository.committed)
         self.assertTrue(result[1])
         self.assertIsNone(result[3])
+
+    def test_postgres_persistence_worker_retries_same_ingest_id_after_failure(self):
+        class WriterConnection:
+            def close(self): pass
+        class WriterRepository:
+            def __init__(self): self.calls=[]; self._db=WriterConnection()
+            def ingest_telemetry(self,payload):
+                self.calls.append(payload["_ingestId"])
+                if len(self.calls)==1: raise RuntimeError("temporary write failure")
+        repository=WriterRepository()
+        payload={"deviceId":"GUMA-DEVICE-001","status":"NORMAL","distanceCm":12.0,
+                 "levelPercentage":50.0,"validSamples":7}
+        with patch.object(main,"PostgresRepository",return_value=repository):
+            worker=main.TelemetryPersistenceWorker({})
+            results=QSignalSpy(worker.result)
+            worker.start()
+            self.assertTrue(worker.submit(payload))
+            self.assertTrue(results.wait(2000))
+            self.assertFalse(results[0][1])
+            self.assertTrue(results.wait(3000))
+            worker.stop(); worker.wait(2000)
+
+        self.assertTrue(results[1][1])
+        self.assertEqual(results[0][0]["_ingestId"],results[1][0]["_ingestId"])
+        self.assertEqual(repository.calls,[results[0][0]["_ingestId"]]*2)
 
     def test_postgres_ingestion_uses_internal_sensor_id_and_preserves_device_json(self):
         from psycopg2.extras import Json
@@ -325,7 +350,7 @@ class TelemetryTests(unittest.TestCase):
         parsed = main.parse_telemetry_line("ESP32 boot complete\n" + json.dumps(payload))
 
         self.assertEqual(parsed["deviceId"], "SEN-UL-001")
-        self.assertEqual(parsed["status"], "NORMAL")
+        self.assertEqual(parsed["status"], "FULL")
         self.assertEqual(parsed["distanceCm"], 42.5)
 
     def test_parser_rejects_missing_identity_and_invalid_measurements(self):
@@ -361,8 +386,24 @@ class TelemetryTests(unittest.TestCase):
         original={"deviceId":"SEN-UL-001","status":"FULL","distanceCm":2.9,
                   "levelPercentage":100,"validSamples":7}
         parsed=main.parse_telemetry_line("boot noise "+json.dumps(original))
-        self.assertEqual(parsed["status"],"NORMAL")
+        self.assertEqual(parsed["status"],"FULL")
         self.assertEqual(parsed["_rawPayload"]["status"],"FULL")
+
+    def test_postgres_full_status_creates_one_informational_incident_and_normal_resolves_it(self):
+        connection=FakeTelemetryConnection()
+        repository=self.postgres_repository(connection)
+        full={"deviceId":"GUMA-DEVICE-001","status":"FULL","distanceCm":2.3,
+              "levelPercentage":100,"validSamples":7}
+        normal={**full,"status":"NORMAL","distanceCm":3.6,"levelPercentage":90.3}
+
+        repository.ingest_telemetry(full)
+        repository.ingest_telemetry(full)
+        active=[alert for alert in connection.alerts if not alert["resolved"]]
+        self.assertEqual(len(active),1)
+        self.assertEqual(active[0]["kind"],"WATER_LEVEL_FULL")
+        self.assertEqual(connection.tank_status,"FULL")
+        repository.ingest_telemetry(normal)
+        self.assertTrue(connection.alerts[0]["resolved"])
 
     def test_persistence_diagnostics_classify_registration_and_schema_errors(self):
         registration=main.telemetry_error_diagnostic(ValueError("Sensor GUMA-DEVICE-001 is not registered in SWIMS."))

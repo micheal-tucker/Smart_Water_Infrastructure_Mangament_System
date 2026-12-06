@@ -16,6 +16,7 @@ from logging.handlers import RotatingFileHandler
 import time
 import re
 import queue
+import uuid
 from collections import deque
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -40,7 +41,7 @@ from PyQt6.QtCore import QSettings
 # ------------------------------ Domain model ------------------------------
 def normalize_device_status(value: str) -> str:
     state = str(value or "").strip().upper()
-    aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "FULL": "NORMAL", "LOW": "LOW", "LOW_WATER": "LOW",
+    aliases = {"OK": "NORMAL", "NORMAL": "NORMAL", "FULL": "FULL", "LOW": "LOW", "LOW_WATER": "LOW",
                "WARNING": "LOW", "CRITICAL": "CRITICAL", "EMPTY": "CRITICAL",
                "ERROR": "SENSOR_ERROR", "FAULT": "SENSOR_ERROR",
                "SENSOR_ERROR": "SENSOR_ERROR"}
@@ -51,6 +52,7 @@ def normalize_device_status(value: str) -> str:
 
 def tank_status_to_device_status(value: str) -> str:
     state = str(value or "").strip().upper()
+    if state == "FULL": return "FULL"
     if state in {"CRITICAL", "EMPTY"}: return "CRITICAL"
     if state in {"WARNING", "LOW", "LOW_WATER"}: return "LOW"
     if state in {"FAULT", "SENSOR_ERROR", "OUT_OF_SERVICE"}: return "SENSOR_ERROR"
@@ -214,7 +216,7 @@ def telemetry_error_diagnostic(exc: Exception) -> dict[str, str]:
         category="persistence_error"
     actions={
         "device_registration":"Register this device code in Sensors and link it to its actual tank; do not enter a fabricated reading.",
-        "postgres_schema_mismatch":"Run docs/telemetry-diagnostics.sql. The current application expects sensor_telemetry.sensor_id as the internal integer key and sensor_telemetry.device_id as the ESP32 code.",
+        "postgres_schema_mismatch":"Run docs/telemetry-diagnostics.sql and compare sensor_telemetry with migrations/002_telemetry_idempotency_and_ack.sql. The application expects sensor_id as the internal key, device_id as the ESP32 code, and ingest_id for retry-safe writes.",
         "foreign_key_violation":"Check that the sensor and linked tank exist and that their database keys are valid.",
         "database_data_validation":"Check telemetry field types, ranges, and database constraints.",
         "json_serialization":"Check that the original telemetry payload contains valid JSON values.",
@@ -305,16 +307,21 @@ class TelemetryPersistenceWorker(QThread):
         self.database_config=dict(database_config) if isinstance(database_config,dict) else database_config
         self._pending=queue.Queue(maxsize=max_pending)
         self._stop_requested=False
+        self._stop_deadline=None
 
     def submit(self,payload):
         try:
-            self._pending.put_nowait(dict(payload))
+            queued=dict(payload)
+            # Keep one identity across retries, including ambiguous commits.
+            queued.setdefault("_ingestId",str(uuid.uuid4()))
+            self._pending.put_nowait(queued)
             return True
         except queue.Full:
             return False
 
     def stop(self):
         self._stop_requested=True
+        self._stop_deadline=time.monotonic()+10.0
 
     def _reject_pending(self,message):
         while True:
@@ -324,44 +331,55 @@ class TelemetryPersistenceWorker(QThread):
             self.result.emit(payload,False,time.monotonic(),diagnostic)
             self._pending.task_done()
 
+    def _wait_retry(self,seconds):
+        retry_deadline=time.monotonic()+seconds
+        if self._stop_requested and self._stop_deadline is not None:
+            retry_deadline=min(retry_deadline,self._stop_deadline)
+        while time.monotonic()<retry_deadline:
+            self.msleep(min(100,max(1,int((retry_deadline-time.monotonic())*1000))))
+
     def run(self):
-        repository=None; retry_seconds=0.5
+        repository=None; retry_seconds=0.5; payload=None
         while True:
-            if self._stop_requested:
-                self._reject_pending("Telemetry writer stopped before persistence; pending data was not saved.")
+            if self._stop_requested and self._stop_deadline is not None and time.monotonic()>=self._stop_deadline:
+                if payload is not None:
+                    diagnostic=telemetry_error_diagnostic(RuntimeError("Application shutdown deadline reached before telemetry could be persisted."))
+                    self.result.emit(payload,False,time.monotonic(),diagnostic)
+                    self._pending.task_done(); payload=None
+                self._reject_pending("Application shutdown deadline reached before queued telemetry could be persisted.")
+            if self._stop_requested and payload is None and self._pending.empty():
                 break
             if repository is None:
                 try:
                     repository=PostgresRepository(self.database_config)
-                    retry_seconds=0.5
                     self.connection_changed.emit(True,"Telemetry writer connected to PostgreSQL.")
                 except Exception as exc:
                     diagnostic=telemetry_error_diagnostic(exc)
                     self.connection_changed.emit(False,diagnostic["message"])
                     logging.getLogger("swims.telemetry").error("Telemetry writer connection failed: %s",diagnostic)
-                    remaining=int(retry_seconds*10)
-                    while remaining and not self._stop_requested:
-                        self.msleep(100); remaining-=1
+                    logging.getLogger("swims.telemetry").exception("Telemetry writer connection traceback")
+                    self._wait_retry(retry_seconds)
                     retry_seconds=min(30.0,retry_seconds*2)
                     continue
-            try:
-                payload=self._pending.get(timeout=0.2)
-            except queue.Empty:
-                continue
+            if payload is None:
+                try: payload=self._pending.get(timeout=0.2)
+                except queue.Empty: continue
             try:
                 repository.ingest_telemetry(payload)
                 self.result.emit(payload,True,time.monotonic(),None)
+                self._pending.task_done(); payload=None; retry_seconds=0.5
             except Exception as exc:
                 diagnostic=telemetry_error_diagnostic(exc)
                 self.result.emit(payload,False,time.monotonic(),diagnostic)
-                logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
+                logging.getLogger("swims.telemetry").error("Telemetry persistence failed; retaining event %s for retry: %s",payload.get("_ingestId"),diagnostic)
+                logging.getLogger("swims.telemetry").exception("Telemetry ingestion traceback for event %s",payload.get("_ingestId"))
                 if diagnostic["category"]=="postgres_connection":
                     try: repository._db.close()
                     except Exception: pass
                     repository=None
                     self.connection_changed.emit(False,diagnostic["message"])
-            finally:
-                self._pending.task_done()
+                self._wait_retry(retry_seconds)
+                retry_seconds=min(30.0,retry_seconds*2)
         if repository is not None:
             try: repository._db.close()
             except Exception: pass
@@ -430,6 +448,7 @@ class WaterTank(WaterAsset):
     @property
     def health(self) -> str:
         state=self.status.upper()
+        if state == "FULL": return "Normal"
         if state in {"SENSOR_ERROR","FAULT"}: return "Sensor Error"
         if state in {"DEVICE_STALE","STALE"}: return "Stale"
         if state in ("CRITICAL","FAULT","MAINTENANCE","OUT_OF_SERVICE","INACTIVE"): return "Critical"
@@ -729,7 +748,7 @@ class DemoRepository(AssetRepository):
             distance = float(distance_cm)
             if not math.isfinite(percentage) or not 0 <= percentage <= 100 or not math.isfinite(distance) or distance < 0:
                 raise ValueError("Invalid sensor distance or water-level percentage.")
-            tank.status = {"NORMAL": "Normal", "LOW": "Warning", "CRITICAL": "Critical"}[state]
+            tank.status = {"NORMAL": "Normal", "LOW": "Warning", "CRITICAL": "Critical", "FULL": "Full"}[state]
             sensor[3] = f"{distance:.1f} cm"
             stamp = now
             last_saved=self._last_reading.get(device_id)
@@ -742,10 +761,11 @@ class DemoRepository(AssetRepository):
                 if alert.tank.startswith(tank.name) and alert.title.startswith("ESP32 ") and f"Device {device_id}" in alert.detail:
                     alert.resolved = True
             if state != "NORMAL":
-                title={"LOW":"ESP32 water level low","CRITICAL":"ESP32 water level critical","SENSOR_ERROR":"ESP32 sensor error"}[state]
+                title={"LOW":"ESP32 water level low","CRITICAL":"ESP32 water level critical",
+                       "FULL":"ESP32 tank full","SENSOR_ERROR":"ESP32 sensor error"}[state]
                 self._alerts.insert(0, Alert(max((a.alert_id for a in self._alerts), default=0) + 1,
                     title, f"{tank.name} · {tank.community}",
-                    "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Warning",
+                    "Critical" if state in {"CRITICAL", "SENSOR_ERROR"} else "Info" if state=="FULL" else "Warning",
                     now.strftime("%Y-%m-%d %H:%M"), f"Device {device_id} reported {state}; valid samples: {samples}; distance: {distance_cm}; level: {level_percentage}%"))
         for alert in self._alerts:
             if not alert.resolved and alert.title=="Device Stale" and device_id in alert.detail:
@@ -827,6 +847,8 @@ class PostgresRepository(AssetRepository):
                 "maintenance":{"maintenance_id","technician_id","equipment_id","maintenance_type","maintenance_date","notes","status"},
                 "technicians":{"technician_id","first_name","last_name","phone_number","email","specialisation"},
                 "alerts":{"alert_id","tank_id","alert_type","alert_message","alert_date","resolved"},
+                "sensor_telemetry":{"sensor_id","device_id","received_at","device_timestamp","distance_cm",
+                    "level_percentage","device_status","valid_samples","sequence_number","raw_payload","ingest_id"},
             }
             missing=[f"{table}.{column}" for table,columns in required.items() for column in columns if column not in available.get(table,set())]
             if missing:
@@ -902,7 +924,7 @@ class PostgresRepository(AssetRepository):
             for alert_id,kind,tank,stamp,detail,resolved,acknowledged in cur.fetchall():
                 normalized=kind.replace("_"," ").title(); upper=kind.upper()
                 known_severity={"SENSOR_ERROR":"Critical","WATER_LEVEL_CRITICAL":"Critical",
-                    "WATER_LEVEL_LOW":"Warning","DEVICE_STALE":"Warning"}
+                    "WATER_LEVEL_LOW":"Warning","WATER_LEVEL_FULL":"Info","DEVICE_STALE":"Warning"}
                 severity=known_severity.get(upper,"Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info")
                 result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved,acknowledged))
             return result
@@ -1178,13 +1200,15 @@ class PostgresRepository(AssetRepository):
                 sequence_number=original.get("sequenceNumber",original.get("sequence"))
                 cur.execute("""INSERT INTO sensor_telemetry
                     (sensor_id,device_id,received_at,device_timestamp,distance_cm,level_percentage,
-                     device_status,valid_samples,sequence_number,raw_payload)
-                    VALUES(%s,%s,NOW(),%s,%s,%s,%s,%s,%s,%s)""",
-                    (sensor_id,device_id,device_timestamp,distance,percentage,state,samples,sequence_number,raw_json))
+                     device_status,valid_samples,sequence_number,raw_payload,ingest_id)
+                    VALUES(%s,%s,NOW(),%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (ingest_id) WHERE ingest_id IS NOT NULL DO NOTHING""",
+                    (sensor_id,device_id,device_timestamp,distance,percentage,state,samples,sequence_number,raw_json,
+                     payload.get("_ingestId") or str(uuid.uuid4())))
                 if state != "SENSOR_ERROR":
-                    tank_status = {"NORMAL": "ACTIVE", "LOW": "WARNING", "CRITICAL": "CRITICAL"}[state]
-                    # Preserve operator-entered tank volume: the ESP32 uses unverified
-                    # bottle calibration, so its percentage is not a volume estimate.
+                    # Preserve operator-entered tank volume: the ESP32 percentage
+                    # is not a calibrated volume estimate for the tank record.
+                    tank_status = {"NORMAL": "ACTIVE", "LOW": "WARNING", "CRITICAL": "CRITICAL", "FULL": "FULL"}[state]
                     cur.execute("UPDATE water_tanks SET status=%s WHERE tank_id=%s", (tank_status, tank_id))
                     cur.execute("SELECT MAX(reading_time) FROM sensor_readings WHERE sensor_id=%s AND reading_unit='%%'",(sensor_id,))
                     last_numeric=cur.fetchone()[0]
@@ -1198,7 +1222,7 @@ class PostgresRepository(AssetRepository):
                 # known generated text and tank relationship; retain their rows.
                 cur.execute("""UPDATE alerts SET resolved=TRUE
                     WHERE tank_id=%s AND resolved=FALSE AND alert_type='LOW_WATER'
-                      AND alert_message='Tank level below 35%'""",(tank_id,))
+                      AND alert_message=%s""",(tank_id,"Tank level below 35%"))
 
                 # Device conditions are identified by their message prefix. A
                 # status row can be stale or out of sync with the alert history,
@@ -1209,13 +1233,13 @@ class PostgresRepository(AssetRepository):
                 if state == "NORMAL":
                     cur.execute("""UPDATE alerts SET resolved=TRUE
                         WHERE tank_id=%s AND resolved=FALSE
-                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')
+                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL','WATER_LEVEL_FULL')
                           AND alert_message LIKE %s""",(tank_id,device_prefix))
                 else:
                     kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
                     cur.execute("""UPDATE alerts SET resolved=TRUE
                         WHERE tank_id=%s AND resolved=FALSE
-                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')
+                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL','WATER_LEVEL_FULL')
                           AND alert_type<>%s AND alert_message LIKE %s""",(tank_id,kind,device_prefix))
                     cur.execute("""SELECT alert_id FROM alerts WHERE tank_id=%s AND alert_type=%s
                         AND resolved=FALSE AND alert_message LIKE %s ORDER BY alert_date,alert_id FOR UPDATE""",
@@ -1224,11 +1248,16 @@ class PostgresRepository(AssetRepository):
                     if len(active_ids)>1:
                         cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND alert_id=ANY(%s)",
                                     (tank_id,active_ids[1:]))
-                    if not active_ids:
-                        condition="measurement failure" if state=="SENSOR_ERROR" else f"{state} water level"
-                        detail = (f"Device {device_id} reported {condition} for tank {tank_code}. "
-                                  f"Sensor ID: {sensor_id}; distance: {distance if distance is not None else 'unavailable'} cm; "
-                                  f"level: {percentage if percentage is not None else 'unavailable'}%; valid samples: {samples}.")
+                    condition="measurement failure" if state=="SENSOR_ERROR" else f"{state} water level"
+                    detail = (f"Device {device_id} reported {condition} for tank {tank_code}. "
+                              f"Sensor ID: {sensor_id}; distance: {distance if distance is not None else 'unavailable'} cm; "
+                              f"level: {percentage if percentage is not None else 'unavailable'}%; valid samples: {samples}.")
+                    if active_ids:
+                        # Refresh the current observation while retaining the
+                        # incident's original alert_date and stable identity.
+                        cur.execute("UPDATE alerts SET alert_message=%s WHERE tank_id=%s AND alert_id=%s AND resolved=FALSE",
+                                    (detail,tank_id,active_ids[0]))
+                    else:
                         cur.execute("""INSERT INTO alerts
                             (tank_id,alert_type,alert_message,alert_date,resolved)
                             VALUES(%s,%s,%s,NOW(),FALSE)""",(tank_id,kind,detail))
@@ -2139,7 +2168,7 @@ class AlertsPage(QWidget):
         filters.addWidget(self.status_filter); filters.addWidget(self.severity_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
         self.acknowledgement_supported=getattr(repo,"supports_alert_acknowledgement",True)
         if not self.acknowledgement_supported:
-            notice=label("Acknowledgement is unavailable until the optional alert acknowledgement migration is applied.","muted"); notice.setWordWrap(True); root.addWidget(notice)
+            notice=label("Acknowledgement is unavailable until migrations/002_telemetry_idempotency_and_ack.sql is applied to this database.","muted"); notice.setWordWrap(True); root.addWidget(notice)
         self.table=QTableWidget(0,6); self.table.setObjectName("incidentTable")
         self.table.setHorizontalHeaderLabels(["SEVERITY","INCIDENT","TANK / DEVICE","FIRST OCCURRED","STATE","ACTIONS"])
         self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True)
@@ -2323,12 +2352,19 @@ class SwimsWindow(QMainWindow):
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
             self.dashboard.update_live_persistence(True)
+            self._connection_text="â—  POSTGRESQL CONNECTED"
+            self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+            self.conn.setToolTip("Telemetry event committed successfully to PostgreSQL.")
             self._schedule_telemetry_refresh(normalize_device_status(payload.get("status")) in {"CRITICAL","SENSOR_ERROR"})
         else:
             self._last_telemetry_diagnostic=diagnostic
             self._device_save_errors[device_id]=f"{diagnostic['category']}: {diagnostic['message']}"
             self.dashboard.update_live_persistence(False,diagnostic["category"])
+            self._connection_text="â—  POSTGRESQL CONNECTED · TELEMETRY SAVE ERROR"
+            self.conn.setStyleSheet("color:#B93F49;background:#FFF2F3;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+            self.conn.setToolTip(f"PostgreSQL connection succeeded, but this telemetry transaction failed: {diagnostic['category']}. Retry is pending.")
             logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
+        self._sync_header_responsive()
         self.refresh_device_status()
 
     def _schedule_telemetry_refresh(self, immediate=False):
@@ -2339,7 +2375,13 @@ class SwimsWindow(QMainWindow):
     def refresh_telemetry_pages(self):
         try:
             data={"tanks":self.repo.tanks(),"alerts":self.repo.alerts(),"communities":self.repo.communities()}
-            self._connection_text="●  DEMO DATA" if self.demo else "●  POSTGRESQL CONNECTED"; self._sync_header_responsive()
+            if self.demo:
+                self._connection_text="●  DEMO DATA"
+            elif self._last_telemetry_diagnostic:
+                self._connection_text="●  POSTGRESQL CONNECTED · TELEMETRY SAVE ERROR"
+            else:
+                self._connection_text="●  POSTGRESQL CONNECTED"
+            self._sync_header_responsive()
             self.dashboard.refresh(include_non_telemetry=False,data=data)
             self.alerts.refresh(data["alerts"])
             self.update_alert_badge(data["alerts"])
