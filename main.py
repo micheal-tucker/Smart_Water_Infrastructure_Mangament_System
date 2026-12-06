@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtCore import Qt, QSize, QRectF
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QLinearGradient, QBrush
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -725,31 +725,221 @@ class TankDialog(QDialog):
                          self.status.currentText(),installed=installed)
 
 
-class LoginDialog(QDialog):
-    """Sign-in for the six named SWIMS operators."""
+
+LOGIN_IMAGE_PATHS = (
+    Path(r"C:\Users\donal\Downloads\Smart Water Infrastructure Dashboard.png"),   # <- change the filename
+    Path(__file__).resolve().parent / "assets" / "login.PNG",  # optional: copy it here
+)
+
+
+class LoginImagePanel(QWidget):
+    """Left-hand image panel: cover-fit photo, navy overlay and tagline."""
+
     def __init__(self):
-        super().__init__(); self.setWindowTitle("Sign in · SWIMS"); self.setFixedSize(440, 570)
-        self.setStyleSheet("QDialog{background:#F4F8FB;} QLabel{color:#183B56;} QLineEdit{padding:13px;border:1px solid #E1EAF0;border-radius:10px;background:white;} QPushButton{padding:13px;border-radius:10px;}")
-        root=QVBoxLayout(self); root.setContentsMargins(42,34,42,30); root.setSpacing(13)
-        brand=QHBoxLayout(); icon=QLabel("≈"); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(48,48); icon.setStyleSheet("background:#1687D9;color:white;border-radius:15px;font-size:34px;font-weight:bold;"); brand.addWidget(icon)
-        name=QVBoxLayout(); t=QLabel("SWIMS"); t.setStyleSheet("font-size:21px;font-weight:800;letter-spacing:1px;color:#102A43;"); name.addWidget(t); sub=QLabel("SMART WATER INFRASTRUCTURE"); sub.setStyleSheet("font-size:9px;letter-spacing:1px;color:#8295A6;"); name.addWidget(sub); brand.addLayout(name); brand.addStretch(); root.addLayout(brand); root.addSpacing(18)
-        art=QFrame(); art.setFixedHeight(142); art.setStyleSheet("background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #DDF5F7,stop:1 #DCEEFF);border-radius:18px;"); artlay=QVBoxLayout(art); artlay.addStretch(); wave=QLabel("     〰      〰      〰"); wave.setStyleSheet("font-size:26px;color:#1687D9;"); artlay.addWidget(wave); artlay.addWidget(QLabel("      Clean water. Connected communities.")); artlay.addStretch(); root.addWidget(art)
-        welcome=QLabel("Welcome back"); welcome.setStyleSheet("font-size:22px;font-weight:700;color:#102A43;"); root.addWidget(welcome); root.addWidget(QLabel("Sign in to your water operations workspace."))
-        root.addSpacing(5); root.addWidget(QLabel("Username")); self.username=QLineEdit(); self.username.setPlaceholderText("Username"); root.addWidget(self.username)
-        root.addWidget(QLabel("Password")); self.password=QLineEdit(); self.password.setPlaceholderText("Enter your password"); self.password.setEchoMode(QLineEdit.EchoMode.Password); root.addWidget(self.password)
-        hint=QLabel("Password format: username + 123"); hint.setAlignment(Qt.AlignmentFlag.AlignRight); hint.setStyleSheet("color:#1687D9;font-weight:600;"); root.addWidget(hint); root.addStretch()
-        button=QPushButton("Sign in to SWIMS  →"); button.setStyleSheet("background:#1687D9;color:white;font-weight:700;"); button.clicked.connect(self._sign_in); root.addWidget(button)
-        root.addWidget(QLabel("Secure access for authorized utility staff"),0,Qt.AlignmentFlag.AlignCenter)
+        super().__init__()
+        self.setFixedWidth(400)
+        self._pixmap = QPixmap()
+        for path in LOGIN_IMAGE_PATHS:
+            if path.is_file():
+                candidate = QPixmap(str(path))
+                if not candidate.isNull():
+                    self._pixmap = candidate
+                    break
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        area = self.rect()
+
+        if not self._pixmap.isNull():
+            scaled = self._pixmap.scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                         Qt.TransformationMode.SmoothTransformation)
+            x = (scaled.width() - area.width()) // 2
+            y = (scaled.height() - area.height()) // 2
+            p.drawPixmap(0, 0, scaled, x, y, area.width(), area.height())
+        else:
+            base = QLinearGradient(0, 0, area.width(), area.height())
+            base.setColorAt(0, QColor("#1687D9"))
+            base.setColorAt(1, QColor("#30C7C9"))
+            p.fillRect(area, QBrush(base))
+
+        # Navy overlay: light at the top, strong at the bottom so text stays readable
+        overlay = QLinearGradient(0, 0, 0, area.height())
+        overlay.setColorAt(0.0, QColor(16, 42, 67, 70))
+        overlay.setColorAt(0.55, QColor(16, 42, 67, 110))
+        overlay.setColorAt(1.0, QColor(16, 42, 67, 235))
+        p.fillRect(area, QBrush(overlay))
+
+        # Brand mark (top-left)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.drawRoundedRect(QRectF(36, 36, 44, 44), 14, 14)
+        p.setPen(QColor(PALETTE["blue"]))
+        font = QFont(self.font()); font.setPointSize(22); font.setBold(True); p.setFont(font)
+        p.drawText(QRectF(36, 36, 44, 44), Qt.AlignmentFlag.AlignCenter, "≈")
+        p.setPen(QColor("white"))
+        font.setPointSize(14); font.setBold(True); p.setFont(font)
+        p.drawText(QRectF(92, 36, 260, 44), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "SWIMS")
+
+        # Tagline (bottom)
+        font.setPointSize(21); font.setBold(True); p.setFont(font)
+        p.setPen(QColor("white"))
+        p.drawText(QRectF(36, area.height() - 190, area.width() - 72, 110),
+                   Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+                   "Clean water.\nConnected communities.")
+        font.setPointSize(10); font.setBold(False); p.setFont(font)
+        p.setPen(QColor(255, 255, 255, 200))
+        p.drawText(QRectF(36, area.height() - 76, area.width() - 72, 44),
+                   Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+                   "Smart water infrastructure management for every community.")
+
+
+class LoginDialog(QDialog):
+    """Welcoming split-screen sign-in for the six named SWIMS operators."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Sign in · SWIMS")
+        self.setFixedSize(920, 600)
+        self.failed_attempts = 0
+        self.setStyleSheet(f"""
+            QDialog {{ background: white; }}
+            QWidget#formPanel {{ background: white; }}
+            QLabel {{ color: {PALETTE['ink']}; background: transparent; }}
+            QLabel#fieldLabel {{ font-weight: 600; color: {PALETTE['navy']}; font-size: 12px; }}
+            QLineEdit {{ padding: 12px 14px; border: 1px solid #DCE6ED; border-radius: 11px;
+                         background: #F8FBFD; font-size: 13px; }}
+            QLineEdit:focus {{ border: 1px solid {PALETTE['blue']}; background: white; }}
+            QPushButton#toggle {{ padding: 12px 16px; border-radius: 11px; background: #F8FBFD;
+                                  border: 1px solid #DCE6ED; color: {PALETTE['muted']}; font-weight: 600; }}
+            QPushButton#toggle:hover {{ border-color: {PALETTE['blue']}; color: {PALETTE['blue']}; }}
+            QPushButton#signin {{ padding: 14px; border-radius: 11px; border: 0;
+                                  background: {PALETTE['blue']}; color: white; font-weight: 700; font-size: 14px; }}
+            QPushButton#signin:hover {{ background: #0874C2; }}
+            QPushButton#signin:pressed {{ background: #0663A8; }}
+        """)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(LoginImagePanel())
+
+        panel = QWidget()
+        panel.setObjectName("formPanel")
+        root = QVBoxLayout(panel)
+        root.setContentsMargins(54, 56, 54, 34)
+        root.setSpacing(8)
+        outer.addWidget(panel, 1)
+
+        # Welcome text
+        welcome = QLabel("Welcome")
+        welcome.setStyleSheet(f"font-size:32px;font-weight:800;color:{PALETTE['navy']};")
+        root.addWidget(welcome)
+        intro = QLabel("We're glad to see you. Sign in to your water operations workspace.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet(f"color:{PALETTE['muted']};font-size:13px;")
+        root.addWidget(intro)
+        root.addSpacing(22)
+
+        # Username
+        user_label = QLabel("Username")
+        user_label.setObjectName("fieldLabel")
+        root.addWidget(user_label)
+        self.username = QLineEdit()
+        self.username.setPlaceholderText("Enter your username")
+        root.addWidget(self.username)
+        root.addSpacing(8)
+
+        # Password
+        pass_label = QLabel("Password")
+        pass_label.setObjectName("fieldLabel")
+        root.addWidget(pass_label)
+        pass_row = QHBoxLayout()
+        pass_row.setSpacing(8)
+        self.password = QLineEdit()
+        self.password.setPlaceholderText("Enter your password")
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        pass_row.addWidget(self.password, 1)
+        self.toggle_button = QPushButton("Show")
+        self.toggle_button.setObjectName("toggle")
+        self.toggle_button.setCheckable(True)
+        self.toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_button.toggled.connect(self._toggle_password)
+        pass_row.addWidget(self.toggle_button)
+        root.addLayout(pass_row)
+
+        # Inline error + hint (hidden until needed)
+        self.error_label = QLabel("")
+        self.error_label.setWordWrap(True)
+        self.error_label.setStyleSheet(f"color:{PALETTE['red']};font-weight:600;")
+        self.error_label.setVisible(False)
+        root.addWidget(self.error_label)
+
+        self.hint = QLabel("Hint: your password is your username followed by 123")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet(f"color:{PALETTE['blue']};font-weight:600;background:#EAF7FB;"
+                                "border-radius:9px;padding:9px 11px;")
+        self.hint.setVisible(False)
+        root.addWidget(self.hint)
+
+        root.addStretch()
+
+        self.signin_button = QPushButton("Sign in to SWIMS  →")
+        self.signin_button.setObjectName("signin")
+        self.signin_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.signin_button.setDefault(True)
+        self.signin_button.clicked.connect(self._sign_in)
+        root.addWidget(self.signin_button)
+        root.addSpacing(6)
+
+        footer = QLabel("🔒  Secure access for authorized utility staff")
+        footer.setStyleSheet(f"color:{PALETTE['muted']};font-size:11px;")
+        root.addWidget(footer, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self.username.returnPressed.connect(self.password.setFocus)
+        self.password.returnPressed.connect(self._sign_in)
+        self.username.textChanged.connect(self._clear_error)
+        self.password.textChanged.connect(self._clear_error)
+
     @staticmethod
     def verify_credentials(username: str, password: str) -> Optional[str]:
-        canonical=next((name for name in LOGIN_USERS if name.casefold()==username.strip().casefold()),None)
-        return canonical if canonical and password==canonical+"123" else None
-    def _sign_in(self):
-        username=self.verify_credentials(self.username.text(),self.password.text())
-        if not username:
-            QMessageBox.warning(self,"Sign in failed","Check the username and password, then try again."); return
-        self.username.setText(username); self.accept()
+        canonical = next((name for name in LOGIN_USERS
+                          if name.casefold() == username.strip().casefold()), None)
+        return canonical if canonical and password == canonical + "123" else None
 
+    def _toggle_password(self, visible: bool) -> None:
+        self.password.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        self.toggle_button.setText("Hide" if visible else "Show")
+
+    def _show_error(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.setVisible(True)
+
+    def _clear_error(self) -> None:
+        self.error_label.setVisible(False)
+
+    def _sign_in(self) -> None:
+        username_text = self.username.text().strip()
+        password_text = self.password.text()
+        if not username_text:
+            self._show_error("Please enter your username.")
+            self.username.setFocus()
+            return
+        if not password_text:
+            self._show_error("Please enter your password.")
+            self.password.setFocus()
+            return
+        username = self.verify_credentials(username_text, password_text)
+        if not username:
+            self.failed_attempts += 1
+            self._show_error("That username or password isn't right. Please try again.")
+            self.hint.setVisible(True)  # hint appears after the first incorrect attempt
+            self.password.selectAll()
+            self.password.setFocus()
+            return
+        self.username.setText(username)
+        self.accept()
 
 # ---------------------------------- Pages ----------------------------------
 class DashboardPage(QWidget):
