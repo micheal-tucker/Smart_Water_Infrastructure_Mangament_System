@@ -4,7 +4,7 @@ from datetime import date, timedelta
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLabel
 
 import main
 
@@ -77,6 +77,20 @@ class DashboardLiveDataTests(unittest.TestCase):
             main.Alert(1, "Open", "TNK-001", "Warning", "now", "detail"),
             main.Alert(2, "Closed", "TNK-002", "Info", "then", "detail", True),
         ]), 1)
+
+    def test_alert_page_exposes_sensor_error_filter_and_live_active_count(self):
+        repository=main.DemoRepository()
+        repository._alerts=[main.Alert(10,"Sensor Error","TNK-001 · Brookside","Critical","now",
+            "Device GUMA-DEVICE-001 reported measurement failure."),
+            main.Alert(11,"Manual notice","TNK-002 · Hillview","Warning","then","Operator note.",True)]
+
+        page=main.AlertsPage(repository)
+
+        self.assertIn("Sensor Error",[page.alert_filter.itemText(i) for i in range(page.alert_filter.count())])
+        self.assertEqual(page.alert_count.text(),"1 active alerts  ·  2 total")
+        page.alert_filter.setCurrentText("Sensor Error")
+        self.assertEqual(page.list.count(),2)  # one matching alert card plus the stretch item
+        self.assertIn("Sensor Error",[widget.text() for widget in page.list_host.findChildren(QLabel)])
 
     def test_demo_tank_deletion_preserves_linked_records(self):
         repository = main.DemoRepository()

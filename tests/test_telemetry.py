@@ -39,14 +39,30 @@ class FakeTelemetryCursor:
         elif sql.startswith("UPDATE water_tanks SET status='SENSOR_ERROR'"):
             self.connection.tank_status="SENSOR_ERROR"
         elif sql.startswith("UPDATE alerts SET resolved=TRUE"):
+            if "alert_id=ANY(%s)" in sql:
+                for index,alert in enumerate(self.connection.alerts,1):
+                    if alert.get("alert_id",index) in params[1]: alert["resolved"]=True
+                self.connection.last_result=self.result
+                return
             for alert in self.connection.alerts:
-                message_pattern=params[1].replace("%","")
-                if alert["tank_id"]==params[0] and not alert["resolved"] and message_pattern in alert["message"]:
-                    if "DEVICE_STALE" in sql and alert["kind"]=="DEVICE_STALE": alert["resolved"]=True
-                    if "IN ('SENSOR_ERROR'" in sql and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL"}: alert["resolved"]=True
+                if alert["tank_id"]!=params[0] or alert["resolved"]: continue
+                if "alert_message='Tank level below 35%'" in sql:
+                    if alert["kind"]=="LOW_WATER" and alert["message"]=="Tank level below 35%": alert["resolved"]=True
+                elif "DEVICE_STALE" in sql and alert["kind"]=="DEVICE_STALE":
+                    if params[1].replace("%","") in alert["message"]: alert["resolved"]=True
+                elif "IN ('SENSOR_ERROR'" in sql:
+                    pattern=params[-1].replace("%","")
+                    if pattern in alert["message"] and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL"}:
+                        excluded=params[1] if "alert_type<>%s" in sql else None
+                        if alert["kind"]!=excluded: alert["resolved"]=True
+        elif sql.startswith("SELECT alert_id FROM alerts WHERE tank_id="):
+            prefix=params[2].replace("%","")
+            self.rows=[(a.get("alert_id",index),) for index,a in enumerate(self.connection.alerts,1)
+                       if a["tank_id"]==params[0] and a["kind"]==params[1] and not a["resolved"] and a["message"].startswith(prefix)]
         elif sql.startswith("SELECT 1 FROM alerts WHERE tank_id="):
-            message_pattern=params[1].replace("%","")
-            self.result=(1,) if any(a["tank_id"]==params[0] and a["kind"]=="DEVICE_STALE" and not a["resolved"] and message_pattern in a["message"] for a in self.connection.alerts) else None
+            message_pattern=params[-1].replace("%","")
+            expected_kind="DEVICE_STALE" if "DEVICE_STALE" in sql else params[1]
+            self.result=(1,) if any(a["tank_id"]==params[0] and a["kind"]==expected_kind and not a["resolved"] and a["message"].startswith(message_pattern) for a in self.connection.alerts) else None
         elif sql.startswith("INSERT INTO sensor_telemetry"):
             self.connection.telemetry.append(params)
         elif sql.startswith("INSERT INTO alerts"):
@@ -56,7 +72,7 @@ class FakeTelemetryCursor:
                 tank_id,kind,message=params[0],"DEVICE_STALE",params[1]
             else:
                 tank_id,kind,message=params
-            self.connection.alerts.append({"tank_id":tank_id,"kind":kind,"message":message,"resolved":False})
+            self.connection.alerts.append({"tank_id":tank_id,"kind":kind,"message":message,"resolved":False,"alert_id":len(self.connection.alerts)+1})
         self.connection.last_result=self.result
 
     def fetchone(self): return self.result
@@ -187,6 +203,37 @@ class TelemetryTests(unittest.TestCase):
         self.assertTrue(all("tank_id,alert_type,alert_message,alert_date,resolved" in sql for sql,_ in alert_inserts))
         self.assertTrue(all(params[0]==16 for _,params in alert_inserts))
         self.assertEqual(connection.commits,7)
+
+    def test_postgres_reconciles_legacy_threshold_duplicates_without_deleting_history(self):
+        connection=FakeTelemetryConnection()
+        connection.alerts.extend({"tank_id":16,"kind":"LOW_WATER","message":"Tank level below 35%","resolved":False} for _ in range(5))
+        connection.alerts.append({"tank_id":16,"kind":"LOW_WATER","message":"Operator reported low water manually.","resolved":False})
+        repository=self.postgres_repository(connection)
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":12.0,"levelPercentage":40.0,
+                 "validSamples":7,"status":"LOW"}
+
+        repository.ingest_telemetry({**payload,"_rawPayload":payload})
+
+        self.assertEqual(len(connection.alerts),7)
+        self.assertTrue(all(alert["resolved"] for alert in connection.alerts[:5]))
+        self.assertFalse(connection.alerts[5]["resolved"])
+        active_device=[a for a in connection.alerts if not a["resolved"] and a["message"].startswith("Device GUMA-DEVICE-001")]
+        self.assertEqual([a["kind"] for a in active_device],["WATER_LEVEL_LOW"])
+
+    def test_postgres_collapses_existing_duplicate_alerts_for_same_device_state(self):
+        connection=FakeTelemetryConnection()
+        connection.alerts.extend({"tank_id":16,"kind":"WATER_LEVEL_LOW",
+            "message":f"Device GUMA-DEVICE-001 reported LOW water level for tank GUMA-TANK-001. {index}",
+            "resolved":False,"alert_id":index} for index in (1,2,3))
+        repository=self.postgres_repository(connection)
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":12.0,"levelPercentage":40.0,
+                 "validSamples":7,"status":"LOW"}
+
+        repository.ingest_telemetry({**payload,"_rawPayload":payload})
+
+        active=[alert for alert in connection.alerts if not alert["resolved"] and alert["kind"]=="WATER_LEVEL_LOW"]
+        self.assertEqual(len(active),1)
+        self.assertEqual(len(connection.alerts),3)
 
     def test_postgres_unregistered_sensor_rolls_back_with_actionable_error(self):
         connection=FakeTelemetryConnection(); connection.registered=False

@@ -1029,6 +1029,8 @@ class PostgresRepository(AssetRepository):
                 raise ValueError("Water-level percentage must be between 0 and 100.")
         elif percentage is not None and (isinstance(level_percentage,bool) or not math.isfinite(percentage) or not 0 <= percentage <= 100):
             raise ValueError("Invalid water-level percentage.")
+        if state == "SENSOR_ERROR":
+            distance = percentage = None
         owns_transaction = self._db.autocommit
         if owns_transaction: self._db.autocommit = False
         try:
@@ -1077,13 +1079,38 @@ class PostgresRepository(AssetRepository):
                         for value, unit in ((distance,"cm"),(percentage,"%")):
                             cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",
                                         (sensor_id,value,unit,new_sensor_status))
-                if state != previous:
+                # Retire the legacy generic 35% alerts created by older SWIMS
+                # builds. They have no device identity, so match only the exact
+                # known generated text and tank relationship; retain their rows.
+                cur.execute("""UPDATE alerts SET resolved=TRUE
+                    WHERE tank_id=%s AND resolved=FALSE AND alert_type='LOW_WATER'
+                      AND alert_message='Tank level below 35%'""",(tank_id,))
+
+                # Device conditions are identified by their message prefix. A
+                # status row can be stale or out of sync with the alert history,
+                # so reconcile on every accepted packet instead of relying only
+                # on a status transition. The sensor and tank row locks serialize
+                # concurrent packets for this device/tank.
+                device_prefix=f"Device {device_id} reported %"
+                if state == "NORMAL":
                     cur.execute("""UPDATE alerts SET resolved=TRUE
                         WHERE tank_id=%s AND resolved=FALSE
                           AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')
-                          AND alert_message LIKE %s""",(tank_id,f"Device {device_id} reported %"))
-                    if state != "NORMAL":
-                        kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
+                          AND alert_message LIKE %s""",(tank_id,device_prefix))
+                else:
+                    kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
+                    cur.execute("""UPDATE alerts SET resolved=TRUE
+                        WHERE tank_id=%s AND resolved=FALSE
+                          AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL')
+                          AND alert_type<>%s AND alert_message LIKE %s""",(tank_id,kind,device_prefix))
+                    cur.execute("""SELECT alert_id FROM alerts WHERE tank_id=%s AND alert_type=%s
+                        AND resolved=FALSE AND alert_message LIKE %s ORDER BY alert_date,alert_id FOR UPDATE""",
+                        (tank_id,kind,device_prefix))
+                    active_ids=[row[0] for row in cur.fetchall()]
+                    if len(active_ids)>1:
+                        cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND alert_id=ANY(%s)",
+                                    (tank_id,active_ids[1:]))
+                    if not active_ids:
                         condition="measurement failure" if state=="SENSOR_ERROR" else f"{state} water level"
                         detail = (f"Device {device_id} reported {condition} for tank {tank_code}. "
                                   f"Sensor ID: {sensor_id}; distance: {distance if distance is not None else 'unavailable'} cm; "
@@ -1362,15 +1389,17 @@ class DashboardPage(QWidget):
         live_card=card(); live_layout=QHBoxLayout(live_card); live_layout.setContentsMargins(16,12,16,12)
         live_layout.addWidget(label("ESP32 LIVE TELEMETRY","sectionTitle")); live_layout.addStretch()
         self.live_reading=label("Waiting for ESP32 data...","muted"); self.live_reading.setStyleSheet("font-weight:700;color:#1687D9;")
-        live_layout.addWidget(self.live_reading); root.addWidget(live_card)
-        specs = [("Communities", "communities", "◈", PALETTE["blue"]),("Water tanks", "tanks", "▤", PALETTE["aqua"]),("Water stored", "water", "≈", PALETTE["green"]),("Active alerts", "alerts", "!", PALETTE["orange"])]
+        live_layout.addWidget(self.live_reading); self.live_details=label("Last received: —  ·  Tank: —  ·  Database save: waiting","muted"); live_layout.addWidget(self.live_details); root.addWidget(live_card)
+        self._live_received_monotonic=None
+        self._live_received_text="—"; self._live_tank_code="—"; self._database_save_text="waiting"
+        specs = [("Communities", "communities", "◈", PALETTE["blue"]),("Water tanks", "tanks", "▤", PALETTE["aqua"]),("Registered sensors", "sensors", "◉", PALETTE["aqua"]),("Online sensors", "online", "●", PALETTE["green"]),("Active alerts", "alerts", "!", PALETTE["orange"]),("Tanks needing attention", "attention", "⚠", PALETTE["red"])]
         for title, key, icon, color in specs:
             frame=card(); lay=QVBoxLayout(frame); lay.setContentsMargins(16,14,16,14); lay.setSpacing(8)
             head=QHBoxLayout(); head.addWidget(label(title,"muted")); head.addStretch(); ico=label(icon); ico.setStyleSheet(f"color:{color};font-size:19px;font-weight:700;"); head.addWidget(ico); lay.addLayout(head)
             val=label("—"); val.setStyleSheet("font-size:27px;font-weight:700;color:#102A43;"); lay.addWidget(val)
             foot=label("Across your service area"); foot.setStyleSheet("font-size:11px;color:#8295A6;"); lay.addWidget(foot)
-            self.metrics.addWidget(frame,0,len(self._metric_cards)); self._metric_cards.append((val,key))
-        for column in range(len(specs)): self.metrics.setColumnStretch(column,1)
+            index=len(self._metric_cards); self.metrics.addWidget(frame,index//3,index%3); self._metric_cards.append((val,key))
+        for column in range(3): self.metrics.setColumnStretch(column,1)
         middle=QHBoxLayout(); middle.setSpacing(14)
         level_card=card(); ll=QVBoxLayout(level_card); ll.setContentsMargins(18,16,18,16); ll.setSpacing(10)
         ll.addWidget(section_heading("Tank level overview", "Live capacity across connected tanks"))
@@ -1405,7 +1434,12 @@ class DashboardPage(QWidget):
         self.level_chart.set_tanks(tanks)
         counts=[sum(t.health==status for t in tanks) for status in ("Normal","Warning","Critical")]
         for target,color,count in zip(self.level_legend,("Healthy","Needs attention","Critical"),counts): target.setText(f"{color} · {count}")
-        values={"communities":str(len(communities)),"tanks":str(len(tanks)),"water":f"{format_litres(sum(t.level for t in tanks))} L","alerts":str(sum(not a.resolved for a in alerts))}
+        sensors=self.repo.records("sensors") if include_non_telemetry else getattr(self,"_sensor_records",[])
+        if include_non_telemetry: self._sensor_records=sensors
+        online=sum(len(fields)>4 and fields[4].strip().upper() in {"ACTIVE","ONLINE","NORMAL"} for _,fields in sensors)
+        values={"communities":str(len(communities)),"tanks":str(len(tanks)),"sensors":str(len(sensors)),
+                "online":str(online),"alerts":str(active_alert_count(alerts)),
+                "attention":str(sum(t.health!="Normal" for t in tanks))}
         for widget,key in self._metric_cards: widget.setText(values[key])
         while self.alert_list.count():
             item=self.alert_list.takeAt(0); w=item.widget()
@@ -1423,7 +1457,29 @@ class DashboardPage(QWidget):
         status=normalize_device_status(payload.get("status"))
         distance_text=f"{float(distance):.1f} cm" if distance is not None else "Unavailable"
         percentage_text=f"{float(percentage):.1f}%" if percentage is not None else "Unavailable"
-        self.live_reading.setText(f"{device}  |  {distance_text}  |  {percentage_text}  |  {status}")
+        samples=payload.get("validSamples","—")
+        self.live_reading.setText(f"{device}  |  {distance_text}  |  {percentage_text}  |  {status}  |  {samples} valid samples")
+        self._live_received_monotonic=time.monotonic()
+        tank_code=next((fields[2] for _,fields in getattr(self,"_sensor_records",[]) if fields and fields[0]==device and len(fields)>2),"Unlinked tank")
+        received=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        self._live_received_text=received; self._live_tank_code=tank_code; self._database_save_text="pending commit"
+        self._render_live_details()
+
+    def update_live_persistence(self, saved, error=""):
+        if saved:
+            stamp=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            self._database_save_text=f"committed at {stamp}"
+        else:
+            self._database_save_text="failed" + (f" · {error}" if error else "")
+        self._render_live_details()
+
+    def _render_live_details(self):
+        self.live_details.setText(f"Last received: {self._live_received_text}  ·  Tank: {self._live_tank_code}  ·  Database save: {self._database_save_text}")
+
+    def refresh_live_freshness(self):
+        if self._live_received_monotonic is None: return
+        age=max(0,int(time.monotonic()-self._live_received_monotonic))
+        self.live_details.setToolTip(f"Latest telemetry received {age} seconds ago. This is separate from database connection status.")
 
 
 class TanksPage(QWidget):
@@ -1767,9 +1823,10 @@ class GenericPage(QWidget):
 class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
         super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
-        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Open alerts","Resolved alerts","Critical","Warning"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
-        self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list_host=QWidget(); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); root.addWidget(self.scroll,1); self.refresh()
+        summary=QHBoxLayout(); self.alert_count=label("0 active alerts","sectionTitle"); summary.addWidget(self.alert_count); summary.addStretch(); root.addLayout(summary)
+        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Active","Resolved","Critical","Warning","Sensor Error"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank, sensor or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
+        self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.list_host=QWidget(); self.list_host.setStyleSheet("background: transparent;"); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); self.scroll.viewport().setStyleSheet("background: transparent;"); root.addWidget(self.scroll,1); self.refresh()
     def refresh(self):
         while self.list.count():
             item=self.list.takeAt(0)
@@ -1777,9 +1834,12 @@ class AlertsPage(QWidget):
         alerts=self.repo.alerts()
         selected=self.alert_filter.currentText() if hasattr(self,"alert_filter") else "All alerts"
         search=self.alert_search.text().strip().casefold() if hasattr(self,"alert_search") else ""
-        if selected=="Open alerts": alerts=[a for a in alerts if not a.resolved]
-        elif selected=="Resolved alerts": alerts=[a for a in alerts if a.resolved]
+        active_count=active_alert_count(alerts)
+        self.alert_count.setText(f"{active_count} active alerts  ·  {len(alerts)} total")
+        if selected=="Active": alerts=[a for a in alerts if not a.resolved]
+        elif selected=="Resolved": alerts=[a for a in alerts if a.resolved]
         elif selected in {"Critical","Warning"}: alerts=[a for a in alerts if a.severity==selected]
+        elif selected=="Sensor Error": alerts=[a for a in alerts if "SENSOR ERROR" in a.title.upper() or "SENSOR_ERROR" in a.detail.upper()]
         if search: alerts=[a for a in alerts if search in (a.title+" "+a.tank+" "+a.detail).casefold()]
         for a in alerts:
             frame=card(); frame.setMinimumHeight(118); row=QHBoxLayout(frame); row.setContentsMargins(16,14,16,14); row.setSpacing(14)
@@ -1794,7 +1854,8 @@ class AlertsPage(QWidget):
                 button=make_button("Mark resolved"); button.clicked.connect(lambda checked=False,x=a:self.resolve(x)); actions.addWidget(button,0,Qt.AlignmentFlag.AlignRight)
             actions.addStretch(); row.addLayout(actions); self.list.addWidget(frame)
         if not alerts:
-            self.list.addWidget(label("No alerts recorded","muted"))
+            empty=card(); empty_layout=QVBoxLayout(empty); empty_layout.setContentsMargins(22,20,22,20)
+            empty_layout.addWidget(label("No matching alerts","sectionTitle")); empty_layout.addWidget(label("Try another filter or search term.","muted")); self.list.addWidget(empty)
         self.list.addStretch(1)
     def resolve(self,alert):
         try:
@@ -1909,6 +1970,7 @@ class SwimsWindow(QMainWindow):
             self._serial_state,device_id,age,self._device_freshness_seconds,saved,
             self._device_save_errors.get(device_id,""),listener_message)
         self.set_device_status(text,message,active,error)
+        self.dashboard.refresh_live_freshness()
 
     def handle_telemetry(self, payload):
         device_id=""
@@ -1923,6 +1985,7 @@ class SwimsWindow(QMainWindow):
             self.dashboard.update_live_telemetry(payload)
             self.repo.ingest_telemetry(payload)
             self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
+            self.dashboard.update_live_persistence(True)
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
             self.tanks.update_live_telemetry(payload)
@@ -1938,6 +2001,7 @@ class SwimsWindow(QMainWindow):
             self._last_telemetry_diagnostic=diagnostic
             if device_id:
                 self._device_save_errors[device_id]=f"{diagnostic['category']}: {diagnostic['message']}"
+            self.dashboard.update_live_persistence(False,diagnostic["category"])
             logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
             self.refresh_device_status()
 
