@@ -21,4 +21,6 @@ The migration does not delete telemetry rows. To roll back safely, restore the p
 
 ## Application behavior and limits
 
-PostgreSQL telemetry ingestion now expects the migrated `sensor_telemetry(sensor_id, device_code, ...)` layout. Until the migration is applied, telemetry persistence will fail visibly and will not claim a successful save. Database calls remain synchronous on the GUI thread. Hardware serial behavior and PostgreSQL commit behavior were not verifiable in this environment.
+PostgreSQL telemetry ingestion expects the migrated `sensor_telemetry(sensor_id, device_code, ...)` layout. Until the migration is applied, telemetry persistence will fail visibly and will not claim a successful save. The device status tooltip and **Telemetry details** button show the last categorized error. SWIMS logs telemetry diagnostics to `%LOCALAPPDATA%\SWIMS\logs\telemetry.log` (or the normal application stream if that folder is not writable); credentials are scrubbed from logged exception messages.
+
+Database calls remain synchronous on the GUI thread. Hardware serial behavior and PostgreSQL commit behavior were not verifiable in this environment.

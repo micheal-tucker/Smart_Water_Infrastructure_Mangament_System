@@ -11,6 +11,8 @@ import os
 import sys
 import math
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import time
 import re
 from collections import deque
@@ -163,6 +165,67 @@ def parse_telemetry_line(raw: bytes | str) -> dict:
     # intact for the structured audit record while exposing normalized state to SWIMS.
     result["_rawPayload"] = payload
     return result
+
+
+def telemetry_error_diagnostic(exc: Exception) -> dict[str, str]:
+    """Return a categorized, credential-scrubbed diagnostic for a failed save."""
+    message=str(exc)
+    message=re.sub(r"(?i)(password\s*=\s*)[^\s]+",r"\1[REDACTED]",message)
+    message=re.sub(r"(?i)(postgres(?:ql)?://[^:/\s]+:)[^@/\s]+@",r"\1[REDACTED]@",message)
+    sqlstate=str(getattr(exc,"pgcode","") or "")
+    kind=type(exc).__name__
+    lower=message.casefold()
+    if isinstance(exc,ValueError) and "not registered" in lower:
+        category="device_registration"
+    elif sqlstate.startswith("42"):
+        category="postgres_schema_mismatch"
+    elif sqlstate=="23503":
+        category="foreign_key_violation"
+    elif sqlstate.startswith("23"):
+        category="postgres_constraint_violation"
+    elif sqlstate.startswith("22"):
+        category="database_data_validation"
+    elif sqlstate.startswith("08") or kind in {"OperationalError","InterfaceError","ConnectionError","TimeoutError"}:
+        category="postgres_connection"
+    elif sqlstate.startswith("40"):
+        category="transaction_failure"
+    elif "json" in lower or kind in {"TypeError","UnicodeEncodeError"}:
+        category="json_serialization"
+    elif isinstance(exc,ValueError):
+        category="telemetry_validation"
+    elif sqlstate:
+        category="postgres_error"
+    else:
+        category="persistence_error"
+    actions={
+        "device_registration":"Register this device code in Sensors and link it to its actual tank; do not enter a fabricated reading.",
+        "postgres_schema_mismatch":"Run docs/telemetry-diagnostics.sql. If the table still has sensor_id VARCHAR(100), review migration 001 and its backup/rollback instructions.",
+        "foreign_key_violation":"Check that the sensor and linked tank exist and that their database keys are valid.",
+        "database_data_validation":"Check telemetry field types, ranges, and database constraints.",
+        "json_serialization":"Check that the original telemetry payload contains valid JSON values.",
+        "postgres_connection":"Check PostgreSQL availability and the application connection configuration.",
+        "transaction_failure":"Check PostgreSQL transaction logs and retry after resolving the reported conflict.",
+    }
+    return {"category":category,"exception_type":kind,"sqlstate":sqlstate or "unavailable",
+            "message":message,"suggested_action":actions.get(category,"Review the full diagnostic and PostgreSQL logs.")}
+
+
+def configure_telemetry_logging() -> None:
+    logger=logging.getLogger("swims.telemetry")
+    logger.setLevel(logging.WARNING)
+    if logger.handlers:
+        return
+    try:
+        log_root=Path(os.environ.get("LOCALAPPDATA",str(Path.home()))) / "SWIMS" / "logs"
+        log_root.mkdir(parents=True,exist_ok=True)
+        handler=RotatingFileHandler(log_root/"telemetry.log",maxBytes=1_000_000,backupCount=3,encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+        logger.propagate=False
+    except OSError:
+        # Keep diagnostics available in the normal application stream if the
+        # per-user log directory is not writable.
+        logger.addHandler(logging.StreamHandler())
 
 
 class SerialWorker(QThread):
@@ -367,7 +430,7 @@ SEED_RECORDS = {
 }
 
 REQUIRED_RECORD_FIELDS = {
-    "sensors": (0,1,2,3,4), "transactions": (0,1,2,3),
+    "sensors": (0,1,2,4), "transactions": (0,1,2,3),
     "equipment": (0,1,2,3), "maintenance": (0,1,2,3,4),
     "technicians": (0,1), "valves": (0,1,2),
 }
@@ -843,17 +906,19 @@ class PostgresRepository(AssetRepository):
         def save_sensor(cur):
             code,sensor_type,tank_code,reading,status=fields; target=tank_id(cur,tank_code)
             parts=reading.strip().split(maxsplit=1)
-            if len(parts)!=2: raise ValueError("Enter the reading as a number and unit, for example 84 % or 12 L/min.")
-            try: numeric=float(parts[0])
-            except ValueError as exc: raise ValueError("Sensor reading must start with a number.") from exc
-            if not math.isfinite(numeric) or numeric<0: raise ValueError("Sensor reading must be a finite, non-negative number.")
+            if parts:
+                if len(parts)!=2: raise ValueError("Enter a reading as a number and unit, for example 84 % or 12 L/min, or leave it blank until a real reading arrives.")
+                try: numeric=float(parts[0])
+                except ValueError as exc: raise ValueError("Sensor reading must start with a number.") from exc
+                if not math.isfinite(numeric) or numeric<0: raise ValueError("Sensor reading must be a finite, non-negative number.")
             if record_id:
                 cur.execute("UPDATE sensors SET sensor_code=%s,sensor_type=%s,tank_id=%s,status=%s WHERE sensor_id=%s",(code,sensor_type,target,status,record_id))
                 if not cur.rowcount: raise ValueError("Sensor no longer exists. Refresh and try again.")
                 sensor_id=record_id
             else:
                 cur.execute("INSERT INTO sensors(sensor_code,sensor_type,tank_id,status) VALUES(%s,%s,%s,%s) RETURNING sensor_id",(code,sensor_type,target,status)); sensor_id=cur.fetchone()[0]
-            cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",(sensor_id,numeric,parts[1],status))
+            if parts:
+                cur.execute("INSERT INTO sensor_readings(sensor_id,reading_value,reading_unit,reading_time,status) VALUES(%s,%s,%s,NOW(),%s)",(sensor_id,numeric,parts[1],status))
             return sensor_id
         if category=="sensors":
             owns_transaction=self._db.autocommit
@@ -1484,7 +1549,7 @@ class GenericRecordDialog(QDialog):
                 if current and field.currentText()!=current: field.addItem(current); field.setCurrentText(current)
             else:
                 field=QLineEdit(current); field.setMinimumWidth(250)
-                hint="YYYY-MM-DD" if "date" in header.lower() else "e.g. 84 % or 12 L/min" if "reading" in header.lower() else f"Enter {header.lower()}"
+                hint="YYYY-MM-DD" if "date" in header.lower() else "Optional; leave blank until a real reading arrives (e.g. 84 %)" if "reading" in header.lower() else f"Enter {header.lower()}"
                 field.setPlaceholderText(hint)
             form.addRow(header,field); self.fields.append(field)
         root.addLayout(form); buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel|QDialogButtonBox.StandardButton.Save)
@@ -1722,6 +1787,7 @@ class SwimsWindow(QMainWindow):
         body=QWidget(); bl=QVBoxLayout(body); bl.setContentsMargins(27,20,27,20); bl.setSpacing(18)
         top=QHBoxLayout(); breadcrumb=QLabel("Operations  /  <b>Dashboard</b>"); breadcrumb.setStyleSheet("color:#8295A6;"); top.addWidget(breadcrumb); top.addStretch(); self.conn=QLabel("●  DEMO DATA" if demo else "●  POSTGRESQL CONNECTED"); self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.addWidget(self.conn); self.theme_button=QPushButton("◐  Dark mode"); self.theme_button.setCheckable(True); self.theme_button.toggled.connect(self.toggle_theme); top.addWidget(self.theme_button); self.alert_button=QPushButton("♧  0"); self.alert_button.clicked.connect(lambda:self.navigate("Alerts")); top.addWidget(self.alert_button); bl.addLayout(top)
         self.device_conn=QLabel("ESP32 DISCONNECTED"); self.device_conn.setStyleSheet("color:#B7791F;background:#FFF4DE;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.insertWidget(2,self.device_conn)
+        self.telemetry_details_button=QPushButton("Telemetry details"); self.telemetry_details_button.clicked.connect(self.show_telemetry_diagnostics); top.insertWidget(3,self.telemetry_details_button)
         self.page_stack=QStackedWidget(); bl.addWidget(self.page_stack,1); outer.addWidget(body,1); self.breadcrumb=breadcrumb
         self.dashboard=DashboardPage(repo,username); self.dashboard.view_all_button.clicked.connect(lambda:self.navigate("Alerts")); self.tanks=TanksPage(repo,self.refresh_dashboard); self.alerts=AlertsPage(repo,self.update_alert_badge)
         profile=SettingsPage(self.toggle_theme,username,self.logout); self.settings=profile
@@ -1742,6 +1808,7 @@ class SwimsWindow(QMainWindow):
         self.navigate("Dashboard")
 
         self._device_saved_at={}; self._device_saved_state={}; self._device_last_received={}; self._device_save_errors={}
+        self._last_telemetry_diagnostic=None; self._last_parser_diagnostic=""; self._last_serial_diagnostic=""
         try: self._device_freshness_seconds=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
         except ValueError: self._device_freshness_seconds=60
         self._serial_state="starting"
@@ -1751,6 +1818,7 @@ class SwimsWindow(QMainWindow):
         self.serial_worker=SerialWorker(serial_port,serial_baud)
         self.serial_worker.telemetry_received.connect(self.handle_telemetry)
         self.serial_worker.connection_changed.connect(self.handle_device_connection)
+        self.serial_worker.parser_diagnostic.connect(self.handle_parser_diagnostic)
         self.serial_worker.start()
         self.device_status_timer=QTimer(self); self.device_status_timer.setInterval(1000)
         self.device_status_timer.timeout.connect(self.refresh_device_status); self.device_status_timer.start()
@@ -1776,7 +1844,27 @@ class SwimsWindow(QMainWindow):
 
     def handle_device_connection(self, state, message):
         self._serial_state=state
+        if state in {"disconnected","unavailable"}:
+            self._last_serial_diagnostic=message
+            logging.getLogger("swims.telemetry").warning("Serial listener %s: %s",state,message)
         self.refresh_device_status(message)
+
+    def handle_parser_diagnostic(self,message):
+        self._last_parser_diagnostic=message
+        logging.getLogger("swims.telemetry").warning("Rejected malformed serial telemetry: %s",message)
+
+    def show_telemetry_diagnostics(self):
+        diagnostic=self._last_telemetry_diagnostic
+        if diagnostic:
+            summary=(f"Category: {diagnostic['category']}\nException: {diagnostic['exception_type']}\n"
+                     f"PostgreSQL SQLSTATE: {diagnostic['sqlstate']}\n\n{diagnostic['message']}\n\n"
+                     f"Suggested action: {diagnostic['suggested_action']}")
+        else:
+            summary="No telemetry persistence error has been recorded in this session."
+        details=(f"Serial listener: {self._last_serial_diagnostic or 'No listener failure recorded.'}\n\n"
+                 f"Last parser diagnostic: {self._last_parser_diagnostic or 'None.'}")
+        box=QMessageBox(self); box.setWindowTitle("Telemetry diagnostics"); box.setIcon(QMessageBox.Icon.Information)
+        box.setText(summary); box.setDetailedText(details); box.exec()
 
     def refresh_device_status(self, listener_message=""):
         device_id=""; age=None; saved=False
@@ -1803,6 +1891,7 @@ class SwimsWindow(QMainWindow):
             self.repo.ingest_telemetry(payload)
             self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
             self._device_save_errors.pop(device_id,None)
+            self._last_telemetry_diagnostic=None
             self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
             if self.page_stack.currentWidget() is self.tanks:
                 self.tanks.refresh()
@@ -1811,8 +1900,11 @@ class SwimsWindow(QMainWindow):
             if isinstance(sensors,GenericPage): sensors.refresh()
             self.refresh_device_status()
         except Exception as exc:
+            diagnostic=telemetry_error_diagnostic(exc)
+            self._last_telemetry_diagnostic=diagnostic
             if device_id:
-                self._device_save_errors[device_id]=str(exc)
+                self._device_save_errors[device_id]=f"{diagnostic['category']}: {diagnostic['message']}"
+            logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
             self.refresh_device_status()
 
     def stop_serial_worker(self):
@@ -1883,6 +1975,7 @@ def load_local_environment(path: Optional[Path] = None) -> None:
 def main() -> int:
     app=QApplication(sys.argv); app.setApplicationName("SWIMS"); app.setStyle("Fusion"); app.setStyleSheet(APP_STYLE)
     load_local_environment()
+    configure_telemetry_logging()
     requested_mode=os.environ.get("SWIMS_MODE","").strip()
     if requested_mode.casefold() not in {"", "demo", "production"}:
         QMessageBox.critical(None,"Invalid application mode","SWIMS_MODE must be 'demo' or 'production'."); return 1

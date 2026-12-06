@@ -58,6 +58,20 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(parsed["status"],"NORMAL")
         self.assertEqual(parsed["_rawPayload"]["status"],"FULL")
 
+    def test_persistence_diagnostics_classify_registration_and_schema_errors(self):
+        registration=main.telemetry_error_diagnostic(ValueError("Sensor GUMA-DEVICE-001 is not registered in SWIMS."))
+        self.assertEqual(registration["category"],"device_registration")
+        class UndefinedColumn(Exception):
+            pgcode="42703"
+        schema=main.telemetry_error_diagnostic(UndefinedColumn("column sensor_telemetry.device_code does not exist"))
+        self.assertEqual(schema["category"],"postgres_schema_mismatch")
+        self.assertEqual(schema["sqlstate"],"42703")
+        secret=main.telemetry_error_diagnostic(RuntimeError("password=hunter2"))
+        self.assertNotIn("hunter2",secret["message"])
+
+    def test_sensor_registration_does_not_require_a_fabricated_reading(self):
+        self.assertNotIn(3,main.REQUIRED_RECORD_FIELDS["sensors"])
+
     def test_demo_repository_does_not_duplicate_sensor_error_alerts(self):
         repository = main.DemoRepository()
         starting_alerts = len(repository.alerts())
