@@ -15,6 +15,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import time
 import re
+import queue
 from collections import deque
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -33,6 +34,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
     QHeaderView, QGraphicsDropShadowEffect,
 )
+from PyQt6.QtCore import QSettings
 
 
 # ------------------------------ Domain model ------------------------------
@@ -280,6 +282,78 @@ class SerialWorker(QThread):
                     time.sleep(0.1)
 
 
+class TelemetryPersistenceWorker(QThread):
+    """Persist accepted serial packets using a connection owned by this thread."""
+    result = pyqtSignal(dict, bool, float, object)
+    connection_changed = pyqtSignal(bool, str)
+
+    def __init__(self, database_config, max_pending=2000):
+        super().__init__()
+        self.database_config=dict(database_config) if isinstance(database_config,dict) else database_config
+        self._pending=queue.Queue(maxsize=max_pending)
+        self._stop_requested=False
+
+    def submit(self,payload):
+        try:
+            self._pending.put_nowait(dict(payload))
+            return True
+        except queue.Full:
+            return False
+
+    def stop(self):
+        self._stop_requested=True
+
+    def _reject_pending(self,message):
+        while True:
+            try: payload=self._pending.get_nowait()
+            except queue.Empty: return
+            diagnostic=telemetry_error_diagnostic(RuntimeError(message))
+            self.result.emit(payload,False,time.monotonic(),diagnostic)
+            self._pending.task_done()
+
+    def run(self):
+        repository=None; retry_seconds=0.5
+        while True:
+            if self._stop_requested:
+                self._reject_pending("Telemetry writer stopped before persistence; pending data was not saved.")
+                break
+            if repository is None:
+                try:
+                    repository=PostgresRepository(self.database_config)
+                    retry_seconds=0.5
+                    self.connection_changed.emit(True,"Telemetry writer connected to PostgreSQL.")
+                except Exception as exc:
+                    diagnostic=telemetry_error_diagnostic(exc)
+                    self.connection_changed.emit(False,diagnostic["message"])
+                    logging.getLogger("swims.telemetry").error("Telemetry writer connection failed: %s",diagnostic)
+                    remaining=int(retry_seconds*10)
+                    while remaining and not self._stop_requested:
+                        self.msleep(100); remaining-=1
+                    retry_seconds=min(30.0,retry_seconds*2)
+                    continue
+            try:
+                payload=self._pending.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                repository.ingest_telemetry(payload)
+                self.result.emit(payload,True,time.monotonic(),None)
+            except Exception as exc:
+                diagnostic=telemetry_error_diagnostic(exc)
+                self.result.emit(payload,False,time.monotonic(),diagnostic)
+                logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
+                if diagnostic["category"]=="postgres_connection":
+                    try: repository._db.close()
+                    except Exception: pass
+                    repository=None
+                    self.connection_changed.emit(False,diagnostic["message"])
+            finally:
+                self._pending.task_done()
+        if repository is not None:
+            try: repository._db.close()
+            except Exception: pass
+
+
 class WaterAsset(ABC):
     """Abstract base class for infrastructure assets."""
 
@@ -384,6 +458,7 @@ class Alert:
     time: str
     detail: str
     resolved: bool = False
+    acknowledged: bool = False
 
 
 @dataclass
@@ -462,6 +537,9 @@ class AssetRepository(ABC):
     def delete_community(self, community_id: int) -> None: ...
 
     @abstractmethod
+    def acknowledge_alert(self, alert_id: int) -> None: ...
+
+    @abstractmethod
     def resolve_alert(self, alert_id: int) -> None: ...
 
     @abstractmethod
@@ -484,7 +562,7 @@ class AssetRepository(ABC):
     def mark_stale_devices(self, threshold_seconds: int) -> int: ...
 
     @abstractmethod
-    def level_history(self, limit: int = 120) -> list[tuple[datetime, float]]: ...
+    def level_history(self, limit: int = 120, sensor_code: Optional[str] = None) -> list[tuple[datetime, float]]: ...
 
     @abstractmethod
     def hourly_usage_today(self) -> list[tuple[int, float]]: ...
@@ -572,6 +650,11 @@ class DemoRepository(AssetRepository):
             if alert.alert_id == alert_id:
                 alert.resolved = True
 
+    def acknowledge_alert(self, alert_id: int) -> None:
+        for alert in self._alerts:
+            if alert.alert_id == alert_id and not alert.resolved:
+                alert.acknowledged = True
+
     def records(self, category: str) -> list[tuple[int, list[str]]]:
         return [(record_id, list(fields)) for record_id, fields in self._records.get(category, [])]
 
@@ -638,7 +721,7 @@ class DemoRepository(AssetRepository):
             last_saved=self._last_reading.get(device_id)
             interval=max(1,int(os.environ.get("SWIMS_TELEMETRY_STORAGE_INTERVAL_SECONDS","5")))
             if state != previous or last_saved is None or (stamp-last_saved).total_seconds() >= interval:
-                self._telemetry_history.append((stamp, percentage))
+                self._telemetry_history.append((stamp, percentage, device_id))
                 self._last_reading[device_id] = stamp
         if state != previous:
             for alert in self._alerts:
@@ -670,8 +753,9 @@ class DemoRepository(AssetRepository):
             tank.status="DEVICE_STALE"
         return sum(1 for a in self._alerts if not a.resolved and a.title=="Device Stale")
 
-    def level_history(self, limit=120):
-        return list(self._telemetry_history)[-max(0, int(limit)):]
+    def level_history(self, limit=120, sensor_code=None):
+        records=[(stamp,value) for stamp,value,device in self._telemetry_history if sensor_code is None or device==sensor_code]
+        return records[-max(0, int(limit)):]
 
     def hourly_usage_today(self) -> list[tuple[int, float]]:
         totals = {}
@@ -698,6 +782,7 @@ class PostgresRepository(AssetRepository):
         except ImportError as exc:
             raise RuntimeError("Install dependencies with: pip install -r requirements.txt") from exc
         timeout=postgres_connect_timeout()
+        self._connection_config=dict(dsn) if isinstance(dsn,dict) else dsn
         if isinstance(dsn,str):
             self._db=psycopg2.connect(dsn,connect_timeout=timeout)
         else:
@@ -705,6 +790,9 @@ class PostgresRepository(AssetRepository):
             self._db=psycopg2.connect(**parameters)
         self._db.autocommit = True
         self._validate_schema()
+
+    def close(self):
+        self._db.close()
 
     def _validate_schema(self) -> None:
         with self._db.cursor() as cur:
@@ -790,15 +878,16 @@ class PostgresRepository(AssetRepository):
 
     def alerts(self) -> list[Alert]:
         with self._db.cursor() as cur:
-            cur.execute("""SELECT a.alert_id,a.alert_type,w.tank_code,a.alert_date,a.alert_message,a.resolved
+            cur.execute("""SELECT a.alert_id,a.alert_type,w.tank_code,a.alert_date,a.alert_message,a.resolved,
+                COALESCE(a.acknowledged,FALSE)
                 FROM alerts a JOIN water_tanks w USING(tank_id) ORDER BY a.alert_date DESC""")
             result=[]
-            for alert_id,kind,tank,stamp,detail,resolved in cur.fetchall():
+            for alert_id,kind,tank,stamp,detail,resolved,acknowledged in cur.fetchall():
                 normalized=kind.replace("_"," ").title(); upper=kind.upper()
                 known_severity={"SENSOR_ERROR":"Critical","WATER_LEVEL_CRITICAL":"Critical",
                     "WATER_LEVEL_LOW":"Warning","DEVICE_STALE":"Warning"}
                 severity=known_severity.get(upper,"Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info")
-                result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved))
+                result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved,acknowledged))
             return result
 
     def save_tank(self, tank: WaterTank) -> WaterTank:
@@ -861,6 +950,11 @@ class PostgresRepository(AssetRepository):
 
     def resolve_alert(self, alert_id: int) -> None:
         with self._db.cursor() as cur: cur.execute("UPDATE alerts SET resolved=TRUE WHERE alert_id=%s", (alert_id,))
+
+    def acknowledge_alert(self, alert_id: int) -> None:
+        with self._db.cursor() as cur:
+            cur.execute("""UPDATE alerts SET acknowledged=TRUE,acknowledged_at=COALESCE(acknowledged_at,NOW())
+                WHERE alert_id=%s AND resolved=FALSE""", (alert_id,))
 
     def records(self, category: str) -> list[tuple[int, list[str]]]:
         with self._db.cursor() as cur:
@@ -1126,11 +1220,15 @@ class PostgresRepository(AssetRepository):
         finally:
             if owns_transaction: self._db.autocommit = True
 
-    def level_history(self, limit=120):
+    def level_history(self, limit=120, sensor_code=None):
         with self._db.cursor() as cur:
-            cur.execute("""SELECT r.reading_time,r.reading_value FROM sensor_readings r
-                JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%%'
-                ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s""", (max(0, int(limit)),))
+            query="""SELECT r.reading_time,r.reading_value FROM sensor_readings r
+                JOIN sensors s USING(sensor_id) WHERE r.reading_unit='%%'"""
+            parameters=[]
+            if sensor_code:
+                query+=" AND s.sensor_code=%s"; parameters.append(sensor_code)
+            query+=" ORDER BY r.reading_time DESC,r.reading_id DESC LIMIT %s"; parameters.append(max(0,int(limit)))
+            cur.execute(query,tuple(parameters))
             return list(reversed(cur.fetchall()))
 
     def mark_stale_devices(self, threshold_seconds):
@@ -1415,8 +1513,11 @@ class DashboardPage(QWidget):
         maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity")); self.maintenance_list=QVBoxLayout(); ml.addLayout(self.maintenance_list)
         bottom.addWidget(maintenance,2); root.addLayout(bottom,1); self.refresh()
 
-    def refresh(self, include_non_telemetry=True):
-        tanks, alerts, communities = self.repo.tanks(), self.repo.alerts(), self.repo.communities()
+    def refresh(self, include_non_telemetry=True, data=None):
+        data=data or {}
+        tanks=data["tanks"] if "tanks" in data else self.repo.tanks()
+        alerts=data["alerts"] if "alerts" in data else self.repo.alerts()
+        communities=data["communities"] if "communities" in data else self.repo.communities()
         if include_non_telemetry:
             self.usage_chart.set_hourly_values(self.repo.hourly_usage_today())
             while self.maintenance_list.count():
@@ -1824,19 +1925,20 @@ class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
         super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
         summary=QHBoxLayout(); self.alert_count=label("0 active alerts","sectionTitle"); summary.addWidget(self.alert_count); summary.addStretch(); root.addLayout(summary)
-        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Active","Resolved","Critical","Warning","Sensor Error"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank, sensor or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
+        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Active","Acknowledged","Resolved","Critical","Warning","Sensor Error"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank, sensor or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
         self.list_host=QWidget(); self.list_host.setStyleSheet("background: transparent;"); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); self.scroll.viewport().setStyleSheet("background: transparent;"); root.addWidget(self.scroll,1); self.refresh()
-    def refresh(self):
+    def refresh(self, alerts=None):
         while self.list.count():
             item=self.list.takeAt(0)
             if item.widget(): item.widget().deleteLater()
-        alerts=self.repo.alerts()
+        alerts=self.repo.alerts() if alerts is None else alerts
         selected=self.alert_filter.currentText() if hasattr(self,"alert_filter") else "All alerts"
         search=self.alert_search.text().strip().casefold() if hasattr(self,"alert_search") else ""
         active_count=active_alert_count(alerts)
         self.alert_count.setText(f"{active_count} active alerts  ·  {len(alerts)} total")
         if selected=="Active": alerts=[a for a in alerts if not a.resolved]
+        elif selected=="Acknowledged": alerts=[a for a in alerts if a.acknowledged and not a.resolved]
         elif selected=="Resolved": alerts=[a for a in alerts if a.resolved]
         elif selected in {"Critical","Warning"}: alerts=[a for a in alerts if a.severity==selected]
         elif selected=="Sensor Error": alerts=[a for a in alerts if "SENSOR ERROR" in a.title.upper() or "SENSOR_ERROR" in a.detail.upper()]
@@ -1849,8 +1951,10 @@ class AlertsPage(QWidget):
             content.addWidget(label(f"{a.tank}   ·   {a.time}","muted"))
             message=QFrame(); message.setObjectName("alertMessage"); message_layout=QVBoxLayout(message); message_layout.setContentsMargins(11,8,11,8)
             detail=label(a.detail,"alertDetail"); detail.setWordWrap(True); detail.setMinimumWidth(280); detail.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred); message_layout.addWidget(detail); content.addWidget(message); row.addLayout(content,1)
-            actions=QVBoxLayout(); actions.setSpacing(10); badge=label("Resolved" if a.resolved else a.severity); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); badge.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:9px;padding:7px 9px;font-size:11px;font-weight:700;"); actions.addWidget(badge,0,Qt.AlignmentFlag.AlignRight)
+            actions=QVBoxLayout(); actions.setSpacing(10); state="Resolved" if a.resolved else "Acknowledged" if a.acknowledged else "New"; badge=label(f"{a.severity} · {state}" if not a.resolved else state); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); badge.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:9px;padding:7px 9px;font-size:11px;font-weight:700;"); actions.addWidget(badge,0,Qt.AlignmentFlag.AlignRight)
             if not a.resolved:
+                if not a.acknowledged:
+                    acknowledge_button=make_button("Acknowledge"); acknowledge_button.clicked.connect(lambda checked=False,x=a:self.acknowledge(x)); actions.addWidget(acknowledge_button,0,Qt.AlignmentFlag.AlignRight)
                 button=make_button("Mark resolved"); button.clicked.connect(lambda checked=False,x=a:self.resolve(x)); actions.addWidget(button,0,Qt.AlignmentFlag.AlignRight)
             actions.addStretch(); row.addLayout(actions); self.list.addWidget(frame)
         if not alerts:
@@ -1862,6 +1966,12 @@ class AlertsPage(QWidget):
             self.repo.resolve_alert(alert.alert_id); self.refresh()
             if self.changed: self.changed()
         except Exception as exc: QMessageBox.critical(self,"Could not resolve alert",str(exc))
+
+    def acknowledge(self,alert):
+        try:
+            self.repo.acknowledge_alert(alert.alert_id); self.refresh()
+            if self.changed: self.changed()
+        except Exception as exc: QMessageBox.critical(self,"Could not acknowledge alert",str(exc))
 
 
 class SwimsWindow(QMainWindow):
@@ -1900,11 +2010,20 @@ class SwimsWindow(QMainWindow):
         for _, title in names: self.page_stack.addWidget(self.page_map[title])
         footer=QHBoxLayout(); footer.addWidget(label("SWIMS ready · device and database status shown above","muted")); footer.addStretch(); footer.addWidget(label("SWIMS v1.0.0  ·  Water services dashboard","muted")); bl.addLayout(footer)
         self.navigate("Dashboard")
+        self.toggle_theme(QSettings("SWIMS","SWIMS").value("dark_mode",False,type=bool))
 
         self._device_saved_at={}; self._device_saved_state={}; self._device_last_received={}; self._device_save_errors={}
         self._last_telemetry_diagnostic=None; self._last_parser_diagnostic=""; self._last_serial_diagnostic=""
         try: self._device_freshness_seconds=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
         except ValueError: self._device_freshness_seconds=60
+        self._telemetry_ui_timer=QTimer(self); self._telemetry_ui_timer.setSingleShot(True)
+        self._telemetry_ui_timer.setInterval(500); self._telemetry_ui_timer.timeout.connect(self.refresh_telemetry_pages)
+        self.persistence_worker=None
+        if isinstance(self.repo,PostgresRepository):
+            self.persistence_worker=TelemetryPersistenceWorker(self.repo._connection_config)
+            self.persistence_worker.result.connect(self.handle_persistence_result)
+            self.persistence_worker.connection_changed.connect(self.handle_persistence_connection)
+            self.persistence_worker.start()
         self._serial_state="starting"
         serial_port=os.environ.get("SWIMS_SERIAL_PORT","COM6").strip()
         try: serial_baud=int(os.environ.get("SWIMS_SERIAL_BAUD","115200"))
@@ -1925,9 +2044,54 @@ class SwimsWindow(QMainWindow):
             count=self.repo.mark_stale_devices(self._device_freshness_seconds)
             if count!=self._stale_alert_count:
                 self._stale_alert_count=count
-                self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh(); self.update_alert_badge()
+                self._schedule_telemetry_refresh()
         except Exception as exc:
             self._device_save_errors["monitor"] = f"Stale-device check failed: {exc}"
+
+    def handle_persistence_connection(self,connected,message):
+        if not connected:
+            self.conn.setText("●  DATABASE WRITER RECONNECTING")
+            self.conn.setStyleSheet("color:#B93F49;background:#FFF2F3;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+            logging.getLogger("swims.telemetry").error("Telemetry writer connection state: %s",message)
+        else:
+            self.conn.setText("●  POSTGRESQL CONNECTED")
+            self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+        self.conn.setToolTip(message)
+
+    def handle_persistence_result(self,payload,saved,saved_monotonic,diagnostic):
+        device_id=str(payload.get("deviceId","")).strip()
+        if saved:
+            self._device_saved_at[device_id]=saved_monotonic
+            self._device_saved_state[device_id]=normalize_device_status(payload.get("status"))
+            self._device_save_errors.pop(device_id,None)
+            self._last_telemetry_diagnostic=None
+            self.dashboard.update_live_persistence(True)
+            self._schedule_telemetry_refresh()
+        else:
+            self._last_telemetry_diagnostic=diagnostic
+            self._device_save_errors[device_id]=f"{diagnostic['category']}: {diagnostic['message']}"
+            self.dashboard.update_live_persistence(False,diagnostic["category"])
+            logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
+        self.refresh_device_status()
+
+    def _schedule_telemetry_refresh(self):
+        if not self._telemetry_ui_timer.isActive(): self._telemetry_ui_timer.start()
+
+    def refresh_telemetry_pages(self):
+        try:
+            data={"tanks":self.repo.tanks(),"alerts":self.repo.alerts(),"communities":self.repo.communities()}
+            self.conn.setText("●  DEMO DATA" if self.demo else "●  POSTGRESQL CONNECTED")
+            self.dashboard.refresh(include_non_telemetry=False,data=data)
+            self.alerts.refresh(data["alerts"])
+            self.update_alert_badge(data["alerts"])
+            current=self.page_stack.currentWidget()
+            if current is self.tanks: self.tanks.refresh()
+            sensors=self.page_map.get("Sensors")
+            if current is sensors and isinstance(sensors,GenericPage): sensors.refresh()
+        except Exception:
+            self.conn.setText("●  DATABASE REFRESH ERROR")
+            self.conn.setStyleSheet("color:#B93F49;background:#FFF2F3;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+            logging.getLogger("swims.telemetry").exception("Telemetry page refresh failed")
 
     def set_device_status(self, text, message, active=False, error=False):
         color="#14835F" if active else "#B93F49" if error else "#B7791F"
@@ -1983,18 +2147,18 @@ class SwimsWindow(QMainWindow):
             # Receipt and database persistence are separate states. Update the
             # live display immediately; only report saved after the repository commits.
             self.dashboard.update_live_telemetry(payload)
+            self.tanks.update_live_telemetry(payload)
+            if self.persistence_worker:
+                if not self.persistence_worker.submit(payload):
+                    raise RuntimeError("Telemetry persistence queue is full; this packet was not saved.")
+                self.refresh_device_status()
+                return
             self.repo.ingest_telemetry(payload)
-            self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
+            self._device_saved_at[device_id]=time.monotonic(); self._device_saved_state[device_id]=status
             self.dashboard.update_live_persistence(True)
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
-            self.tanks.update_live_telemetry(payload)
-            self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
-            if self.page_stack.currentWidget() is self.tanks:
-                self.tanks.refresh()
-            self.update_alert_badge()
-            sensors=self.page_map.get("Sensors")
-            if isinstance(sensors,GenericPage): sensors.refresh()
+            self._schedule_telemetry_refresh()
             self.refresh_device_status()
         except Exception as exc:
             diagnostic=telemetry_error_diagnostic(exc)
@@ -2009,8 +2173,13 @@ class SwimsWindow(QMainWindow):
         worker=getattr(self,"serial_worker",None)
         if worker and worker.isRunning(): worker.stop(); worker.wait(2500)
 
+    def stop_persistence_worker(self):
+        worker=getattr(self,"persistence_worker",None)
+        if worker and worker.isRunning(): worker.stop(); worker.wait(10000)
+
     def closeEvent(self, event):
-        self.device_status_timer.stop(); self.stale_check_timer.stop(); self.stop_serial_worker(); super().closeEvent(event)
+        self.device_status_timer.stop(); self.stale_check_timer.stop(); self._telemetry_ui_timer.stop()
+        self.stop_serial_worker(); self.stop_persistence_worker(); super().closeEvent(event)
 
     def navigate(self,title):
         index=list(self.page_map).index(title); self.page_stack.setCurrentIndex(index); self.breadcrumb.setText(f"Operations  /  <b>{title}</b>")
@@ -2030,8 +2199,9 @@ class SwimsWindow(QMainWindow):
             self.next_window=SwimsWindow(self.repo,self.demo,login.username.text())
             self.next_window.show()
         self.close()
-    def update_alert_badge(self):
-        self.alert_button.setText(f"♧  {active_alert_count(self.repo.alerts())}")
+    def update_alert_badge(self,alerts=None):
+        alerts=self.repo.alerts() if alerts is None else alerts
+        self.alert_button.setText(f"♧  {active_alert_count(alerts)}")
     def refresh_dashboard(self):
         self.dashboard.refresh(); self.update_alert_badge()
     def community_changed(self):
@@ -2045,6 +2215,7 @@ class SwimsWindow(QMainWindow):
         self.tanks.filter.blockSignals(False); self.tanks.refresh()
     def toggle_theme(self, dark: bool):
         QApplication.instance().setStyleSheet(DARK_STYLE if dark else APP_STYLE)
+        QSettings("SWIMS","SWIMS").setValue("dark_mode",bool(dark))
         self.theme_button.setText("☼  Light mode" if dark else "◐  Dark mode")
         if hasattr(self,"settings") and self.settings.dark.isChecked()!=dark:
             self.settings.dark.blockSignals(True); self.settings.dark.setChecked(dark); self.settings.dark.blockSignals(False)

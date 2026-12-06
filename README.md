@@ -9,7 +9,7 @@ SWIMS is a final-year object-oriented programming project. It uses PostgreSQL fo
 - Dashboard with community, tank, water-level, and alert summaries
 - Community and tank management with add, edit, delete, search, and filtering
 - Sensor, transaction, equipment, valve, maintenance, and technician record management
-- Alert messages with severity and resolve actions
+- Alert messages with severity, acknowledgement, and resolution actions
 - PDF and Excel reports for usage, tank status, alerts, and maintenance
 - Light and dark appearance options
 - PostgreSQL persistence and sample-data demo mode

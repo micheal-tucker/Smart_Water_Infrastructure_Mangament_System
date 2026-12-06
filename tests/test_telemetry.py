@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import main
 from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtTest import QSignalSpy, QTest
 
 
 class FakeTelemetryCursor:
@@ -118,6 +119,28 @@ class TelemetryTests(unittest.TestCase):
         repository=main.PostgresRepository.__new__(main.PostgresRepository)
         repository._db=connection or FakeTelemetryConnection()
         return repository
+
+    def test_postgres_persistence_worker_emits_success_only_after_repository_commit(self):
+        class WriterConnection:
+            def close(self): pass
+        class WriterRepository:
+            def __init__(self): self.committed=False; self._db=WriterConnection()
+            def ingest_telemetry(self,payload): self.committed=True
+        repository=WriterRepository()
+        payload={"deviceId":"GUMA-DEVICE-001","status":"NORMAL","distanceCm":12.0,
+                 "levelPercentage":50.0,"validSamples":7}
+        with patch.object(main,"PostgresRepository",return_value=repository):
+            worker=main.TelemetryPersistenceWorker({})
+            results=QSignalSpy(worker.result)
+            worker.start()
+            self.assertTrue(worker.submit(payload))
+            self.assertTrue(results.wait(2000))
+            result=results[0]
+            worker.stop(); worker.wait(2000)
+
+        self.assertTrue(repository.committed)
+        self.assertTrue(result[1])
+        self.assertIsNone(result[3])
 
     def test_postgres_ingestion_uses_internal_sensor_id_and_preserves_device_json(self):
         from psycopg2.extras import Json
@@ -369,6 +392,15 @@ class TelemetryTests(unittest.TestCase):
         repository.apply_telemetry("SEN-UL-001", 42.5, 75, "NORMAL")
         self.assertTrue(next(alert for alert in repository.alerts() if alert.title.startswith("ESP32 sensor error")).resolved)
 
+    def test_demo_alert_acknowledgement_is_preserved_and_does_not_resolve(self):
+        repository=main.DemoRepository()
+        alert=next(alert for alert in repository.alerts() if not alert.resolved)
+
+        repository.acknowledge_alert(alert.alert_id)
+
+        self.assertTrue(alert.acknowledged)
+        self.assertFalse(alert.resolved)
+
     def test_demo_repository_rejects_unregistered_devices(self):
         repository = main.DemoRepository()
 
@@ -409,6 +441,7 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(initial_live.text(),"ESP32: no live reading")
             window.handle_telemetry({"deviceId": "SEN-UL-001", "distanceCm": 42.5,
                                      "levelPercentage": 40, "status": "NORMAL", "validSamples":7})
+            QTest.qWait(600)
 
             level_cell=window.tanks.table.cellWidget(0,1)
             stored_level=level_cell.findChild(QLabel,"storedTankLevel")
