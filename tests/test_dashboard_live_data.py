@@ -1,6 +1,7 @@
 import os
 import unittest
 from datetime import date, timedelta
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -86,11 +87,52 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         page=main.AlertsPage(repository)
 
-        self.assertIn("Sensor Error",[page.alert_filter.itemText(i) for i in range(page.alert_filter.count())])
-        self.assertEqual(page.alert_count.text(),"1 active alerts  ·  2 total")
-        page.alert_filter.setCurrentText("Sensor Error")
-        self.assertEqual(page.list.count(),2)  # one matching alert card plus the stretch item
-        self.assertIn("Sensor Error",[widget.text() for widget in page.list_host.findChildren(QLabel)])
+        self.assertIn("Sensor errors",[page.status_filter.itemText(i) for i in range(page.status_filter.count())])
+        self.assertEqual(page.summary_values["active"].text(),"1")
+        page.status_filter.setCurrentText("Sensor errors")
+        self.assertEqual(page.table.rowCount(),1)
+        self.assertTrue(page.table.item(0,1).text().startswith("Sensor Error"))
+
+    def test_alert_page_groups_duplicate_active_tank_incidents_but_resolves_all_records(self):
+        repository=main.DemoRepository()
+        first=main.Alert(40,"Low Water","TNK-001","Warning","09:00","Tank level below 35%")
+        second=main.Alert(41,"Water Level Low","TNK-001","Warning","09:01","Device SEN-2 reported LOW water level")
+        repository._alerts=[first,second]
+
+        page=main.AlertsPage(repository)
+
+        self.assertEqual(page.table.rowCount(),1)
+        self.assertIn("2 matching records",page.table.item(0,1).text())
+        page.resolve_group([first,second])
+        self.assertTrue(first.resolved and second.resolved)
+
+    def test_category_pages_show_live_record_summaries_and_status_filter(self):
+        repository=main.DemoRepository()
+        page=main.GenericPage(repository,"maintenance","Maintenance","Work orders",main.RECORD_SCHEMAS["maintenance"])
+
+        self.assertEqual(page.summary_values[0].text(),str(len(repository.records("maintenance"))))
+        self.assertIsNotNone(page.status_filter)
+        if page.status_filter.count()>1:
+            page.status_filter.setCurrentIndex(1)
+            self.assertTrue(any(page.table.isRowHidden(row) for row in range(page.table.rowCount())))
+
+    def test_window_collapses_navigation_and_applies_dark_styles_to_tank_controls(self):
+        settings=main.QSettings("SWIMS","SWIMS"); prior=settings.value("dark_mode",False,type=bool)
+        with patch.object(main.SerialWorker,"start",lambda self:None):
+            window=main.SwimsWindow(main.DemoRepository(),True,"Test operator")
+        try:
+            window.show(); window.resize(820,700); self.app.processEvents()
+            self.assertEqual(window.sidebar.width(),72)
+            self.assertTrue(all(button.text()==window.nav_icons[title] for title,button in window.nav_buttons))
+            window.navigate("Tank management"); window.toggle_theme(True); self.app.processEvents()
+            self.assertTrue(self.app.property("swimsDarkMode"))
+            bars=window.findChildren(main.QProgressBar)
+            self.assertTrue(bars)
+            self.assertIn("background:#344958",bars[0].styleSheet())
+            window.resize(1300,760); self.app.processEvents()
+            self.assertEqual(window.sidebar.width(),226)
+        finally:
+            window.toggle_theme(prior); window.close(); settings.setValue("dark_mode",prior)
 
     def test_demo_tank_deletion_preserves_linked_records(self):
         repository = main.DemoRepository()

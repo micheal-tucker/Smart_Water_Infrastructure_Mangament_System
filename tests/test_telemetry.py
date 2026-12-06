@@ -401,6 +401,23 @@ class TelemetryTests(unittest.TestCase):
         self.assertTrue(alert.acknowledged)
         self.assertFalse(alert.resolved)
 
+    def test_demo_low_water_incident_uses_recovery_hysteresis(self):
+        repository=main.DemoRepository()
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"LOW","distanceCm":10,
+            "levelPercentage":30,"validSamples":7})
+        active=[a for a in repository.alerts() if not a.resolved and "water level low" in a.title]
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":10,
+            "levelPercentage":37,"validSamples":7})
+
+        self.assertEqual(len([a for a in repository.alerts() if not a.resolved and "water level low" in a.title]),1)
+        self.assertFalse(active[0].resolved)
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":10,
+            "levelPercentage":40,"validSamples":7})
+        self.assertFalse(active[0].resolved)
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":10,
+            "levelPercentage":41,"validSamples":7})
+        self.assertTrue(active[0].resolved)
+
     def test_demo_repository_rejects_unregistered_devices(self):
         repository = main.DemoRepository()
 
@@ -441,7 +458,7 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(initial_live.text(),"ESP32: no live reading")
             window.handle_telemetry({"deviceId": "SEN-UL-001", "distanceCm": 42.5,
                                      "levelPercentage": 40, "status": "NORMAL", "validSamples":7})
-            QTest.qWait(600)
+            QTest.qWait(2600)
 
             level_cell=window.tanks.table.cellWidget(0,1)
             stored_level=level_cell.findChild(QLabel,"storedTankLevel")

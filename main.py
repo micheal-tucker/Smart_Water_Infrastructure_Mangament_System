@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QFileDialog, QSizePolicy, QScrollArea,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QProgressBar, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
     QHeaderView, QGraphicsDropShadowEffect,
 )
 from PyQt6.QtCore import QSettings
@@ -55,6 +55,19 @@ def tank_status_to_device_status(value: str) -> str:
     if state in {"WARNING", "LOW", "LOW_WATER"}: return "LOW"
     if state in {"FAULT", "SENSOR_ERROR", "OUT_OF_SERVICE"}: return "SENSOR_ERROR"
     return "NORMAL"
+
+
+def apply_low_water_hysteresis(state: str, percentage: Optional[float], previous: str) -> str:
+    """Keep a low-water incident active until the reading clears a small recovery band."""
+    if state != "NORMAL" or previous != "LOW" or percentage is None:
+        return state
+    try:
+        recovery=float(os.environ.get("SWIMS_LOW_WATER_RECOVERY_PERCENT","40"))
+    except ValueError as exc:
+        raise ValueError("SWIMS_LOW_WATER_RECOVERY_PERCENT must be a number from 35 to 100") from exc
+    if not math.isfinite(recovery) or not 35 < recovery <= 100:
+        raise ValueError("SWIMS_LOW_WATER_RECOVERY_PERCENT must be greater than 35 and no more than 100")
+    return "LOW" if float(percentage) <= recovery else "NORMAL"
 
 
 def device_status_presentation(listener_state: str, device_id: str = "",
@@ -703,6 +716,7 @@ class DemoRepository(AssetRepository):
             raise ValueError(f"Tank {sensor[2]} linked to {device_id} was not found.")
         previous = self._device_states.get(device_id, "SENSOR_ERROR" if str(sensor[4]).upper() in {"FAULT", "SENSOR_ERROR"}
                     else tank_status_to_device_status(tank.status))
+        state=apply_low_water_hysteresis(state,None if level_percentage is None else float(level_percentage),previous)
         now=datetime.now()
         self._telemetry_events.append({"payload":payload.get("_rawPayload",payload),"deviceId":device_id,"status":state,"received_at":now})
         self._last_received[device_id]=now
@@ -1147,6 +1161,7 @@ class PostgresRepository(AssetRepository):
                     raise ValueError(f"Sensor {device_id} references missing tank ID {tank_id}.")
                 tank_code, capacity, old_level, old_tank_status = tank
                 previous = "SENSOR_ERROR" if str(old_sensor_status).upper() in {"FAULT", "SENSOR_ERROR"} else tank_status_to_device_status(old_tank_status)
+                state=apply_low_water_hysteresis(state,percentage,previous)
                 new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
                 cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
                 cur.execute("""UPDATE alerts SET resolved=TRUE
@@ -1296,15 +1311,25 @@ LOGIN_USERS = ("Donald", "Michael", "Aziz", "Joshua", "Mohamed", "Alex")
 APP_STYLE = f"""
 QWidget {{ font-family: 'Segoe UI'; color: {PALETTE['ink']}; font-size: 13px; }}
 QMainWindow, QDialog {{ background: {PALETTE['canvas']}; }}
+QWidget#pageCanvas {{ background: {PALETTE['canvas']}; }}
 QFrame#sidebar {{ background: {PALETTE['navy']}; border: none; }}
-QFrame#card {{ background: white; border: 1px solid {PALETTE['line']}; border-radius: 14px; }}
+QFrame#card {{ background: {PALETTE['white']}; border: 1px solid {PALETTE['line']}; border-radius: 13px; }}
 QFrame#alertMessage {{ background: #F3F8FB; border: none; border-radius: 9px; }}
 QLabel#muted {{ color: {PALETTE['muted']}; }}
 QLabel#alertDetail {{ color: {PALETTE['ink']}; }}
 QLabel#pageTitle {{ color: {PALETTE['navy']}; font-size: 25px; font-weight: 700; }}
 QLabel#sectionTitle {{ color: {PALETTE['navy']}; font-size: 15px; font-weight: 700; }}
+QLabel#metricValue {{ color: {PALETTE['navy']}; font-size: 27px; font-weight: 750; }}
+QLabel#summaryValue {{ color: {PALETTE['navy']}; font-size: 23px; font-weight: 750; }}
+QLabel#summaryValue[tone="critical"] {{ color: {PALETTE['red']}; }}
+QLabel#summaryValue[tone="warning"] {{ color: {PALETTE['orange']}; }}
+QLabel#summaryValue[tone="info"] {{ color: {PALETTE['blue']}; }}
+QLabel#summaryValue[tone="active"] {{ color: {PALETTE['green']}; }}
+QLabel#liveReading {{ color: {PALETTE['blue']}; font-size: 14px; font-weight: 700; }}
 QPushButton {{ background: white; border: 1px solid {PALETTE['line']}; border-radius: 9px; padding: 9px 14px; font-weight: 600; }}
 QPushButton:hover {{ border-color: {PALETTE['blue']}; color: {PALETTE['blue']}; }}
+QPushButton:pressed {{ background: #EAF3F9; }}
+QPushButton:disabled {{ color: #98A7B3; background: #F1F4F6; border-color: #E3E9ED; }}
 QPushButton#primary {{ background: {PALETTE['blue']}; color: white; border: 0; padding: 10px 16px; }}
 QPushButton#primary:hover {{ background: #0874C2; color: white; }}
 QPushButton#danger {{ color: #B93F49; background: #FFF2F3; border-color: #F2C9CD; padding: 7px 9px; }}
@@ -1312,12 +1337,15 @@ QPushButton#nav {{ background: transparent; color: #B9CAD8; border: 0; border-ra
 QPushButton#nav:hover, QPushButton#nav[selected="true"] {{ background: #23445E; color: white; }}
 QLineEdit, QComboBox {{ background: white; border: 1px solid {PALETTE['line']}; border-radius: 9px; padding: 10px 11px; min-height: 18px; }}
 QLineEdit:focus, QComboBox:focus {{ border: 1px solid {PALETTE['blue']}; }}
-QTableWidget {{ background: white; border: none; gridline-color: {PALETTE['line']}; border-radius: 12px; selection-background-color: #E9F5FC; selection-color: {PALETTE['ink']}; }}
-QTableWidget::item {{ padding: 5px 10px; border-bottom: 1px solid #F0F4F7; }}
-QTableWidget::item:alternate {{ background: #FAFCFD; }}
-QTableWidget::item {{ padding: 5px 10px; border-bottom: 1px solid #F0F4F7; }}
-QTableWidget::item:alternate {{ background: #FAFCFD; }}
-QHeaderView::section {{ background: #F7FAFC; color: {PALETTE['muted']}; border: none; border-bottom: 1px solid {PALETTE['line']}; padding: 11px; font-weight: 600; }}
+QComboBox QAbstractItemView {{ background: white; color: {PALETTE['ink']}; selection-background-color: #E9F5FC; border: 1px solid {PALETTE['line']}; }}
+QTableWidget {{ background: white; border: 1px solid {PALETTE['line']}; gridline-color: {PALETTE['line']}; border-radius: 10px; selection-background-color: #E9F5FC; selection-color: {PALETTE['ink']}; alternate-background-color: #FAFCFD; }}
+QTableWidget::item {{ padding: 6px 9px; border-bottom: 1px solid #F0F4F7; }}
+QHeaderView::section {{ background: #F7FAFC; color: {PALETTE['muted']}; border: none; border-bottom: 1px solid {PALETTE['line']}; padding: 10px; font-size: 10px; font-weight: 700; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: #C7D4DE; border-radius: 4px; min-height: 28px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QToolTip {{ background: #102A43; color: white; border: 0; padding: 5px 7px; }}
+QPushButton#nav[compact="true"] {{ text-align: center; padding: 12px 5px; }}
 QCheckBox {{ spacing: 10px; padding: 7px 2px; }}
 QCheckBox::indicator {{ width: 18px; height: 18px; }}
 QScrollArea {{ border: none; background: transparent; }}
@@ -1327,17 +1355,28 @@ DARK_STYLE = APP_STYLE + f"""
 QMainWindow, QDialog, QWidget {{ background: #101D29; color: #E6EEF5; }}
 QFrame#card {{ background: #182A39; border: 1px solid #294052; }}
 QFrame#alertMessage {{ background: #203444; }}
-QLabel#pageTitle, QLabel#sectionTitle {{ color: #F0F6FA; }}
+QLabel#pageTitle, QLabel#sectionTitle, QLabel#metricValue, QLabel#summaryValue {{ color: #F0F6FA; }}
+QLabel#summaryValue[tone="critical"] {{ color: #FF858B; }}
+QLabel#summaryValue[tone="warning"] {{ color: #FFC15D; }}
+QLabel#summaryValue[tone="info"] {{ color: #63C4E2; }}
+QLabel#summaryValue[tone="active"] {{ color: #55D6A7; }}
+QLabel#liveReading {{ color: #65B9F2; }}
 QLabel#muted {{ color: #9DB0BF; }}
 QLabel#alertDetail {{ color: #D8E4EC; }}
 QLineEdit, QComboBox, QTableWidget {{ background: #182A39; color: #E6EEF5; border-color: #294052; }}
+QComboBox QAbstractItemView {{ background: #182A39; color: #E6EEF5; selection-background-color: #254966; border-color: #294052; }}
 QHeaderView::section {{ background: #203444; color: #B8C8D4; border-color: #294052; }}
 QPushButton {{ background: #203444; color: #E6EEF5; border-color: #294052; }}
+QPushButton:pressed {{ background: #294B62; }}
+QPushButton:disabled {{ color: #708392; background: #1B2B37; border-color: #273B49; }}
 QPushButton#primary {{ background: {PALETTE['blue']}; color: white; }}
 QPushButton#danger {{ color: #F2A0A4; background: #43282D; border-color: #613A3F; }}
 QTableWidget {{ selection-background-color: #254966; selection-color: white; }}
 QTableWidget::item {{ border-bottom-color: #223746; }}
-QTableWidget::item:alternate {{ background: #152533; }}
+QTableWidget {{ alternate-background-color: #152533; }}
+QScrollBar::handle:vertical {{ background: #405A6D; }}
+QToolTip {{ background: #263B4B; color: #F1F6F9; border: 1px solid #486274; }}
+QPushButton#nav[compact="true"] {{ text-align: center; padding: 12px 5px; }}
 """
 
 
@@ -1379,16 +1418,17 @@ class DonutChart(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark=bool(QApplication.instance().property("swimsDarkMode"))
         rect = self.rect().adjusted(18, 18, -18, -18)
-        p.setPen(QPen(QColor("#EAF0F4"), 16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.drawArc(rect, 0, 360 * 16)
+        p.setPen(QPen(QColor("#294052" if dark else "#EAF0F4"), 16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.drawArc(rect, 0, 360 * 16)
         counts=[sum(t.health==status for t in self.tanks) for status in ("Normal","Warning","Critical")]
         total=max(sum(counts),1); segments=[(round(count/total*360),color) for count,color in zip(counts,(PALETTE["green"],PALETTE["orange"],PALETTE["red"]))]
         start = 90 * 16
         for degrees, color in segments:
             p.setPen(QPen(QColor(color), 16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)); p.drawArc(rect, start, -degrees * 16); start -= degrees * 16
-        p.setPen(QColor(PALETTE["navy"])); f = p.font(); f.setPointSize(22); f.setBold(True); p.setFont(f)
+        p.setPen(QColor("#F0F6FA" if dark else PALETTE["navy"])); f = p.font(); f.setPointSize(22); f.setBold(True); p.setFont(f)
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, str(len(self.tanks)))
-        f.setPointSize(9); f.setBold(False); p.setFont(f); p.setPen(QColor(PALETTE["muted"]))
+        f.setPointSize(9); f.setBold(False); p.setFont(f); p.setPen(QColor("#9DB0BF" if dark else PALETTE["muted"]))
         p.drawText(self.rect().adjusted(0, 30, 0, 0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, "Tanks")
 
 
@@ -1407,14 +1447,17 @@ class UsageChart(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); r = self.rect().adjusted(32, 12, -12, -28)
+        dark=bool(QApplication.instance().property("swimsDarkMode")); grid=QColor("#294052" if dark else "#EAF0F4"); text=QColor("#9DB0BF" if dark else PALETTE["muted"])
         if not self.has_data:
-            p.setPen(QColor(PALETTE["muted"])); p.drawText(r, Qt.AlignmentFlag.AlignCenter, "No usage records today")
+            p.setPen(text); p.drawText(r, Qt.AlignmentFlag.AlignCenter, "No usage records today")
             return
         vals = self.values
         maximum = max(vals)
         for tick in range(4):
             y = r.top() + tick * r.height() / 3
-            p.setPen(QPen(QColor("#EAF0F4"), 1)); p.drawLine(int(r.left()), int(y), int(r.right()), int(y))
+            p.setPen(QPen(grid, 1)); p.drawLine(int(r.left()), int(y), int(r.right()), int(y))
+            tick_value=maximum*(1-tick/3)
+            p.setPen(text); p.drawText(0,int(y-7),28,14,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter,f"{tick_value:,.0f}")
         points = []
         for i, val in enumerate(vals):
             x = r.left() + i * r.width() / (len(vals)-1); y = r.bottom() - val * r.height()/maximum
@@ -1423,7 +1466,7 @@ class UsageChart(QWidget):
         for a, b in zip(points, points[1:]): p.drawLine(*a, *b)
         p.setBrush(QColor(PALETTE["blue"])); p.setPen(Qt.PenStyle.NoPen)
         for x, y in points: p.drawEllipse(x-3, y-3, 6, 6)
-        p.setPen(QColor(PALETTE["muted"])); f = p.font(); f.setPointSize(8); p.setFont(f)
+        p.setPen(text); f = p.font(); f.setPointSize(8); p.setFont(f)
         for hour in (0, 6, 12, 18, 23):
             x = r.left() + hour*r.width()/23; p.drawText(int(x-18), r.bottom()+20, f"{hour:02}:00")
 
@@ -1485,21 +1528,25 @@ class LoginDialog(QDialog):
 class DashboardPage(QWidget):
     def __init__(self, repo: AssetRepository, username: str = "Michael"):
         super().__init__(); self.repo = repo; self.username=username
-        root = QVBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(18)
+        shell=QVBoxLayout(self); shell.setContentsMargins(0,0,0,0)
+        self.content_scroll=QScrollArea(); self.content_scroll.setWidgetResizable(True); self.content_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content_widget=QWidget(); self.content_scroll.setWidget(self.content_widget); shell.addWidget(self.content_scroll)
+        root = QVBoxLayout(self.content_widget); root.setContentsMargins(0, 0, 8, 8); root.setSpacing(16)
         top = QHBoxLayout(); top.addWidget(section_heading(f"Welcome, {self.username} 👋", "Here’s what’s happening across your water network.")); top.addStretch()
         live = QLabel("●  SAMPLE DATA" if isinstance(repo,DemoRepository) else "●  DATABASE DATA"); live.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:10px;padding:8px 12px;font-size:11px;font-weight:700;"); top.addWidget(live,0,Qt.AlignmentFlag.AlignTop); root.addLayout(top)
         self.metrics = QGridLayout(); self.metrics.setSpacing(12); self.metrics.setContentsMargins(0,0,0,0); root.addLayout(self.metrics); self._metric_cards=[]
-        live_card=card(); live_layout=QHBoxLayout(live_card); live_layout.setContentsMargins(16,12,16,12)
-        live_layout.addWidget(label("ESP32 LIVE TELEMETRY","sectionTitle")); live_layout.addStretch()
-        self.live_reading=label("Waiting for ESP32 data...","muted"); self.live_reading.setStyleSheet("font-weight:700;color:#1687D9;")
-        live_layout.addWidget(self.live_reading); self.live_details=label("Last received: —  ·  Tank: —  ·  Database save: waiting","muted"); live_layout.addWidget(self.live_details); root.addWidget(live_card)
-        self._live_received_monotonic=None
+        live_card=card(); live_layout=QVBoxLayout(live_card); live_layout.setContentsMargins(18,14,18,14); live_layout.setSpacing(6)
+        live_layout.addWidget(label("ESP32 LIVE TELEMETRY","sectionTitle"))
+        self.live_reading=label("Waiting for ESP32 data...","liveReading"); self.live_reading.setWordWrap(True); live_layout.addWidget(self.live_reading)
+        self.live_details=label("Last received: —  ·  Tank: —  ·  Database save: waiting","muted"); self.live_details.setWordWrap(True); live_layout.addWidget(self.live_details); root.addWidget(live_card)
+        self._live_received_monotonic=None; self._latest_alert_signature=None
         self._live_received_text="—"; self._live_tank_code="—"; self._database_save_text="waiting"
         specs = [("Communities", "communities", "◈", PALETTE["blue"]),("Water tanks", "tanks", "▤", PALETTE["aqua"]),("Registered sensors", "sensors", "◉", PALETTE["aqua"]),("Online sensors", "online", "●", PALETTE["green"]),("Active alerts", "alerts", "!", PALETTE["orange"]),("Tanks needing attention", "attention", "⚠", PALETTE["red"])]
         for title, key, icon, color in specs:
-            frame=card(); lay=QVBoxLayout(frame); lay.setContentsMargins(16,14,16,14); lay.setSpacing(8)
+            frame=card(); frame.setMinimumHeight(112); lay=QVBoxLayout(frame); lay.setContentsMargins(16,14,16,14); lay.setSpacing(7)
             head=QHBoxLayout(); head.addWidget(label(title,"muted")); head.addStretch(); ico=label(icon); ico.setStyleSheet(f"color:{color};font-size:19px;font-weight:700;"); head.addWidget(ico); lay.addLayout(head)
-            val=label("—"); val.setStyleSheet("font-size:27px;font-weight:700;color:#102A43;"); lay.addWidget(val)
+            val=label("—","metricValue"); val.setAlignment(Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignLeft); val.setMinimumHeight(36); lay.addWidget(val)
             foot=label("Across your service area"); foot.setStyleSheet("font-size:11px;color:#8295A6;"); lay.addWidget(foot)
             index=len(self._metric_cards); self.metrics.addWidget(frame,index//3,index%3); self._metric_cards.append((val,key))
         for column in range(3): self.metrics.setColumnStretch(column,1)
@@ -1544,17 +1591,19 @@ class DashboardPage(QWidget):
         if include_non_telemetry: self._sensor_records=sensors
         online=sum(len(fields)>4 and fields[4].strip().upper() in {"ACTIVE","ONLINE","NORMAL"} for _,fields in sensors)
         values={"communities":str(len(communities)),"tanks":str(len(tanks)),"sensors":str(len(sensors)),
-                "online":str(online),"alerts":str(active_alert_count(alerts)),
+                "online":str(online),"alerts":str(len(AlertsPage._group_active([a for a in alerts if not a.resolved]))),
                 "attention":str(sum(t.health!="Normal" for t in tanks))}
         for widget,key in self._metric_cards: widget.setText(values[key])
-        while self.alert_list.count():
-            item=self.alert_list.takeAt(0); w=item.widget()
-            if w: w.deleteLater()
         active_alerts=[a for a in alerts if not a.resolved]
-        if not active_alerts:
-            self.alert_list.addWidget(label("No active alerts","muted"))
-        for alert in active_alerts[:3]:
-            row=QHBoxLayout(); dot=label("●"); color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]; dot.setStyleSheet(f"color:{color};"); row.addWidget(dot); col=QVBoxLayout(); col.addWidget(label(alert.title)); col.addWidget(label(f"{alert.tank}  ·  {alert.time}","muted")); row.addLayout(col,1); self.alert_list.addLayout(row)
+        signature=tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.acknowledged) for a in active_alerts[:3])
+        if signature!=self._latest_alert_signature:
+            self._latest_alert_signature=signature
+            while self.alert_list.count():
+                item=self.alert_list.takeAt(0); w=item.widget()
+                if w: w.deleteLater()
+            if not active_alerts: self.alert_list.addWidget(label("No active incidents. The network is clear.","muted"))
+            for alert in active_alerts[:3]:
+                row=QHBoxLayout(); row.setSpacing(10); dot=label("●"); color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]; dot.setStyleSheet(f"color:{color};"); row.addWidget(dot,0,Qt.AlignmentFlag.AlignTop); col=QVBoxLayout(); col.setSpacing(3); col.addWidget(label(alert.title,"sectionTitle")); col.addWidget(label(f"{alert.tank}  ·  {alert.time}","muted")); row.addLayout(col,1); self.alert_list.addLayout(row)
 
 
     def update_live_telemetry(self, payload):
@@ -1608,16 +1657,24 @@ class TanksPage(QWidget):
             self._live_telemetry[device_id]={"status":normalize_device_status(payload.get("status")),
                 "distance":payload.get("distanceCm"),"percentage":payload.get("levelPercentage")}
 
-    def refresh(self):
-        query=self.search.text().lower(); community=self.filter.currentText(); tanks=[t for t in self.repo.tanks() if (not query or query in t.name.lower() or query in t.community.lower()) and (community=="All communities" or t.community==community)]
+    @staticmethod
+    def _style_level_bar(level_bar):
+        dark=bool(QApplication.instance().property("swimsDarkMode")); track="#344958" if dark else "#E9EFF3"
+        level_bar.setStyleSheet(f"QProgressBar{{background:{track};border:0;border-radius:3px}} QProgressBar::chunk{{background:{level_bar.property('fillColor')};border-radius:3px}}")
+
+    def refresh(self, all_tanks=None):
+        all_tanks=self.repo.tanks() if all_tanks is None else all_tanks
+        query=self.search.text().lower(); community=self.filter.currentText(); tanks=[t for t in all_tanks if (not query or query in t.name.lower() or query in t.community.lower()) and (community=="All communities" or t.community==community)]
         sensor_tanks={fields[0]:fields[2] for _,fields in self.repo.records("sensors") if len(fields)>2}
         live_by_tank={sensor_tanks[device]:reading for device,reading in self._live_telemetry.items() if device in sensor_tanks}
-        all_tanks=self.repo.tanks(); average=round(sum(t.percentage for t in all_tanks)/len(all_tanks)) if all_tanks else 0
+        average=round(sum(t.percentage for t in all_tanks)/len(all_tanks)) if all_tanks else 0
         for widget,value in zip(self.summary_values,(f"{len(all_tanks):02d} tanks",f"{average}% average",f"{sum(t.health=='Critical' for t in all_tanks):02d} critical")): widget.setText(value)
         self.table.setRowCount(len(tanks))
         for r,t in enumerate(tanks):
             c=QWidget(); cl=QVBoxLayout(c); cl.setContentsMargins(8,5,8,5); cl.addWidget(label(t.name)); cl.addWidget(label(f"{t.community} · Updated {t.updated}","muted")); self.table.setCellWidget(r,0,c)
             bar=QWidget(); bl=QVBoxLayout(bar); bl.setContentsMargins(8,5,8,5); stored=label(f"Tank record: {t.percentage}%"); stored.setObjectName("storedTankLevel"); stored.setStyleSheet(f"color:{PALETTE['red'] if t.percentage<30 else PALETTE['orange'] if t.percentage<50 else PALETTE['green']};font-weight:700;"); bl.addWidget(stored)
+            level_bar=QProgressBar(); level_bar.setObjectName("tankLevelBar"); level_bar.setRange(0,100); level_bar.setValue(round(t.percentage)); level_bar.setTextVisible(False); level_bar.setFixedHeight(7); level_bar.setToolTip(f"Stored tank record: {t.percentage}% capacity"); level_bar.setProperty("fillColor",PALETTE['red'] if t.percentage<30 else PALETTE['orange'] if t.percentage<50 else PALETTE['green']); self._style_level_bar(level_bar)
+            bl.addWidget(level_bar)
             live=live_by_tank.get(t.name)
             if live is None:
                 live_text="ESP32: no live reading"
@@ -1629,7 +1686,7 @@ class TanksPage(QWidget):
             sensor_level=label(live_text,"muted"); sensor_level.setObjectName("liveSensorReading"); bl.addWidget(sensor_level); self.table.setCellWidget(r,1,bar)
             self.table.setItem(r,2,QTableWidgetItem(f"{format_litres(t.capacity)} L")); self.table.setItem(r,3,QTableWidgetItem(f"{t.flow:g} L/min")); self.table.setItem(r,4,QTableWidgetItem("●  "+t.valve))
             badge=QLabel("  "+t.status.replace("_"," ").title()+"  "); color=PALETTE["green"] if t.health=="Normal" else PALETTE["orange"] if t.health=="Warning" else PALETTE["red"]; badge.setStyleSheet(f"color:{color};background:#18{color[1:]};border-radius:8px;padding:5px;font-weight:600;"); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); self.table.setCellWidget(r,5,badge)
-            actions=QWidget(); ar=QHBoxLayout(actions); ar.setContentsMargins(3,4,3,4); ar.setSpacing(5); edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,x=t:self.edit_tank(x)); delete.clicked.connect(lambda checked=False,x=t:self.delete_tank(x)); ar.addWidget(edit); ar.addWidget(delete); self.table.setCellWidget(r,6,actions); self.table.setRowHeight(r,72)
+            actions=QWidget(); ar=QHBoxLayout(actions); ar.setContentsMargins(3,4,3,4); ar.setSpacing(5); edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,x=t:self.edit_tank(x)); delete.clicked.connect(lambda checked=False,x=t:self.delete_tank(x)); ar.addWidget(edit); ar.addWidget(delete); self.table.setCellWidget(r,6,actions); self.table.setRowHeight(r,80)
 
     def add_tank(self):
         dlg=TankDialog(self.repo.communities(),self.status_options)
@@ -1684,6 +1741,10 @@ class CommunityPage(QWidget):
         top=QHBoxLayout(); top.setSpacing(14); top.addWidget(section_heading("Communities","Manage service areas and connected households.")); top.addStretch()
         self.search=QLineEdit(); self.search.setPlaceholderText("Search communities…"); self.search.setMaximumWidth(260); top.addWidget(self.search)
         add=make_button("＋  Add community",True); add.clicked.connect(self.add_community); top.addWidget(add); root.addLayout(top)
+        summary=QHBoxLayout(); summary.setSpacing(10); self.summary_values=[]
+        for title,caption in (("Communities","Service areas"),("Linked tanks","Across all areas"),("Households","Registered connections")):
+            frame=card(); frame.setMinimumHeight(82); box=QVBoxLayout(frame); box.setContentsMargins(14,10,14,10); box.addWidget(label(title,"muted")); value=label("—","summaryValue"); box.addWidget(value); box.addWidget(label(caption,"muted")); summary.addWidget(frame); self.summary_values.append(value)
+        root.addLayout(summary)
         frame=card(); layout=QVBoxLayout(frame); layout.setContentsMargins(8,8,8,8)
         self.table=QTableWidget(0,5)
         self.table.setHorizontalHeaderLabels(["COMMUNITY","LOCATION","TANKS","HOUSEHOLDS","ACTIONS"])
@@ -1703,6 +1764,7 @@ class CommunityPage(QWidget):
         self.search.textChanged.connect(self._filter); self.refresh()
     def refresh(self):
         communities=self.repo.communities(); self.table.setRowCount(len(communities))
+        for widget,value in zip(self.summary_values,(len(communities),sum(c.tanks for c in communities),sum(c.households for c in communities))): widget.setText(f"{value:,}")
         for row,item in enumerate(communities):
             values=[item.name,item.location,str(item.tanks),f"{item.households:,}"]
             for col,value in enumerate(values): self.table.setItem(row,col,QTableWidgetItem(value))
@@ -1863,10 +1925,29 @@ class GenericPage(QWidget):
         super().__init__(); self.repo,self.category,self.title,self.headers=repo,category,title,headers
         root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16)
         top=QHBoxLayout(); top.setSpacing(14); top.addWidget(section_heading(title,description)); top.addStretch()
-        self.search=QLineEdit(); self.search.setPlaceholderText("Search records…"); self.search.setMaximumWidth(260)
+        self.search=QLineEdit(); self.search.setPlaceholderText(f"Search {title.lower()}…"); self.search.setMaximumWidth(260); self.search.setClearButtonEnabled(True)
         add=make_button("＋  Add record",True); add.clicked.connect(self.add_record)
         export=make_button("Export CSV"); export.clicked.connect(self.export_csv)
         top.addWidget(self.search); top.addWidget(export); top.addWidget(add); root.addLayout(top)
+        self.summary=QHBoxLayout(); self.summary.setSpacing(10); self.summary_values=[]
+        summary_specs={
+            "sensors":(("Registered devices","Active devices","Faulted devices"),("All registered sensors","Connected and reporting","Requiring inspection")),
+            "transactions":(("Transactions","Recorded volume","Usage records"),("All saved entries","Litres across records","Consumption activity")),
+            "equipment":(("Equipment assets","Operational","Needs service"),("Registered inventory","Ready for use","Maintenance or fault status")),
+            "valves":(("Valves","Open","Closed or faulted"),("Registered infrastructure","Currently open","Require review")),
+            "maintenance":(("Work orders","Scheduled","In progress / completed"),("Maintenance history","Upcoming work","Tracked work")),
+            "technicians":(("Technicians","Assigned","Unassigned"),("Registered team","With recorded work","No linked work orders")),
+        }
+        titles,details=summary_specs.get(category,(("Records","Current entries","Status overview"),("Saved in SWIMS","Available for review","Based on saved data")))
+        self.summary_titles=titles
+        for title_text,detail_text in zip(titles,details):
+            frame=card(); frame.setMinimumHeight(82); box=QVBoxLayout(frame); box.setContentsMargins(14,10,14,10); box.addWidget(label(title_text,"muted")); value=label("—","summaryValue"); box.addWidget(value); box.addWidget(label(detail_text,"muted")); self.summary.addWidget(frame); self.summary_values.append(value)
+        root.addLayout(self.summary)
+        filter_row=QHBoxLayout(); status_index={"sensors":4,"equipment":3,"valves":2,"maintenance":3,"transactions":1}.get(category)
+        self.status_filter=QComboBox() if status_index is not None else None
+        if self.status_filter:
+            filter_row.addWidget(label("Filter by type" if category=="transactions" else "Filter by status","muted")); self.status_filter.addItem("All types" if category=="transactions" else "All statuses"); filter_row.addWidget(self.status_filter); self.status_filter.currentIndexChanged.connect(self._filter)
+            filter_row.addStretch(); root.addLayout(filter_row)
         table_card=card(); card_layout=QVBoxLayout(table_card); card_layout.setContentsMargins(8,8,8,8)
         self.table=QTableWidget(0,len(headers)+1); self.table.setHorizontalHeaderLabels([*headers,"ACTIONS"])
         self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
@@ -1877,6 +1958,11 @@ class GenericPage(QWidget):
         self.search.textChanged.connect(self._filter); self.refresh()
     def refresh(self):
         rows=self.repo.records(self.category); self.table.setRowCount(len(rows))
+        self._refresh_summary(rows)
+        if self.status_filter:
+            all_value="All types" if self.category=="transactions" else "All statuses"
+            current=self.status_filter.currentText(); values=sorted({fields[status_index] for _,fields in rows if len(fields)>status_index and fields[status_index].strip()})
+            self.status_filter.blockSignals(True); self.status_filter.clear(); self.status_filter.addItem(all_value); self.status_filter.addItems(values); self.status_filter.setCurrentText(current if current in values else all_value); self.status_filter.blockSignals(False)
         for row,(record_id,fields) in enumerate(rows):
             for column,value in enumerate(fields):
                 item=QTableWidgetItem(str(value)); item.setData(Qt.ItemDataRole.UserRole,record_id); self.table.setItem(row,column,item)
@@ -1885,10 +1971,41 @@ class GenericPage(QWidget):
             self.table.setCellWidget(row,len(self.headers),actions); self.table.setRowHeight(row,56)
         self._filter(self.search.text())
     def _filter(self,query):
-        query=query.casefold()
+        query=query.casefold() if isinstance(query,str) else self.search.text().casefold()
+        selected=self.status_filter.currentText() if self.status_filter else ("All types" if self.category=="transactions" else "All statuses")
+        status_index={"sensors":4,"equipment":3,"valves":2,"maintenance":3,"transactions":1}.get(self.category)
         for row in range(self.table.rowCount()):
             match=any(query in (self.table.item(row,col).text().casefold() if self.table.item(row,col) else "") for col in range(len(self.headers)))
-            self.table.setRowHidden(row,bool(query) and not match)
+            status_match=selected in {"All statuses","All types"} or status_index is None or (self.table.item(row,status_index) is not None and self.table.item(row,status_index).text()==selected)
+            self.table.setRowHidden(row,not match or not status_match)
+
+    def _refresh_summary(self,rows):
+        records=[fields for _,fields in rows]
+        if self.category=="sensors":
+            active=sum(len(row)>4 and row[4].strip().upper() in {"ACTIVE","ONLINE","NORMAL"} for row in records)
+            issue=sum(len(row)>4 and row[4].strip().upper() in {"FAULT","STALE","OFFLINE","INACTIVE"} for row in records)
+            values=(len(records),active,issue)
+        elif self.category=="transactions":
+            total=0.0
+            for row in records:
+                try: total+=float(row[2])
+                except (ValueError,IndexError): pass
+            values=(len(records),f"{total:,.0f} L",sum(len(row)>1 and row[1].strip().upper()=="USAGE" for row in records))
+        elif self.category=="equipment":
+            states=[row[3].strip().upper() if len(row)>3 else "" for row in records]
+            values=(len(records),sum(state in {"ACTIVE","OPERATIONAL","AVAILABLE"} for state in states),sum(state in {"FAULT","FAULTY","MAINTENANCE","SERVICE"} for state in states))
+        elif self.category=="valves":
+            states=[row[2].strip().upper() if len(row)>2 else "" for row in records]
+            values=(len(records),sum(state=="OPEN" for state in states),sum(state in {"CLOSED","FAULT","FAULTY"} for state in states))
+        elif self.category=="maintenance":
+            states=[row[3].strip().casefold() if len(row)>3 else "" for row in records]
+            values=(len(records),sum("schedul" in state or "pending" in state for state in states),sum("progress" in state or "complet" in state for state in states))
+        elif self.category=="technicians":
+            assigned={row[2].strip().casefold() for _,row in self.repo.records("maintenance") if len(row)>2 and row[2].strip()}
+            team={f"{row[0]} {row[1]}".strip().casefold() for row in records if len(row)>1}
+            values=(len(records),len(team&assigned),len(team-assigned))
+        else: values=(len(records),len(records),"—")
+        for widget,value in zip(self.summary_values,values): widget.setText(str(value))
     def add_record(self):
         dialog=GenericRecordDialog(f"Add {self.title.rstrip('s').lower()}",self.headers,required_fields=REQUIRED_RECORD_FIELDS[self.category],choices=self._choices())
         if dialog.exec()==QDialog.DialogCode.Accepted:
@@ -1928,52 +2045,97 @@ class GenericPage(QWidget):
 
 class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
-        super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
-        summary=QHBoxLayout(); self.alert_count=label("0 active alerts","sectionTitle"); summary.addWidget(self.alert_count); summary.addStretch(); root.addLayout(summary)
-        filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Active","Acknowledged","Resolved","Critical","Warning","Sensor Error"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank, sensor or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
+        super().__init__(); self.repo=repo; self.changed=changed
+        root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(14)
+        root.addWidget(section_heading("Alerts & incidents","One operational view for new, acknowledged and resolved incidents."))
+        summary=QHBoxLayout(); summary.setSpacing(10); self.summary_values={}
+        for key,title,color in (("active","Active incidents",PALETTE["blue"]),("critical","Critical",PALETTE["red"]),("warning","Warnings",PALETTE["orange"]),("info","Informational",PALETTE["aqua"]),("history","Total records",PALETTE["muted"])):
+            frame=card(); frame.setMinimumHeight(82); box=QVBoxLayout(frame); box.setContentsMargins(14,10,14,10)
+            box.addWidget(label(title,"muted")); value=label("—","summaryValue"); value.setProperty("tone",key); box.addWidget(value); summary.addWidget(frame); self.summary_values[key]=value
+        root.addLayout(summary)
+        filters=QHBoxLayout(); filters.setSpacing(10)
+        self.status_filter=QComboBox(); self.status_filter.addItems(["Active incidents","Acknowledged","Resolved history","All incidents","Sensor errors"])
+        self.status_filter.currentIndexChanged.connect(lambda *_:self.refresh())
+        self.severity_filter=QComboBox(); self.severity_filter.addItems(["All severities","Critical","Warning","Info"]); self.severity_filter.currentIndexChanged.connect(lambda *_:self.refresh())
+        self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search incident, tank or device…"); self.alert_search.setClearButtonEnabled(True); self.alert_search.textChanged.connect(lambda *_:self.refresh())
+        filters.addWidget(self.status_filter); filters.addWidget(self.severity_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
         self.acknowledgement_supported=getattr(repo,"supports_alert_acknowledgement",True)
         if not self.acknowledgement_supported:
             notice=label("Acknowledgement is unavailable until the optional alert acknowledgement migration is applied.","muted"); notice.setWordWrap(True); root.addWidget(notice)
-        self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
-        self.list_host=QWidget(); self.list_host.setStyleSheet("background: transparent;"); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); self.scroll.viewport().setStyleSheet("background: transparent;"); root.addWidget(self.scroll,1); self.refresh()
+        self.table=QTableWidget(0,6); self.table.setObjectName("incidentTable")
+        self.table.setHorizontalHeaderLabels(["SEVERITY","INCIDENT","TANK / DEVICE","FIRST OCCURRED","STATE","ACTIONS"])
+        self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False); self.table.setTextElideMode(Qt.TextElideMode.ElideRight); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        header=self.table.horizontalHeader(); header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch); header.setSectionResizeMode(5,QHeaderView.ResizeMode.Fixed); header.resizeSection(5,218)
+        self.table.setColumnWidth(0,112); self.table.setColumnWidth(2,210); self.table.setColumnWidth(3,150); self.table.setColumnWidth(4,135)
+        root.addWidget(self.table,1); self._last_table_signature=None; self.refresh()
     def refresh(self, alerts=None):
-        while self.list.count():
-            item=self.list.takeAt(0)
-            if item.widget(): item.widget().deleteLater()
         alerts=self.repo.alerts() if alerts is None else alerts
-        selected=self.alert_filter.currentText() if hasattr(self,"alert_filter") else "All alerts"
-        search=self.alert_search.text().strip().casefold() if hasattr(self,"alert_search") else ""
-        active_count=active_alert_count(alerts)
-        self.alert_count.setText(f"{active_count} active alerts  ·  {len(alerts)} total")
-        if selected=="Active": alerts=[a for a in alerts if not a.resolved]
-        elif selected=="Acknowledged": alerts=[a for a in alerts if a.acknowledged and not a.resolved]
-        elif selected=="Resolved": alerts=[a for a in alerts if a.resolved]
-        elif selected in {"Critical","Warning"}: alerts=[a for a in alerts if a.severity==selected]
-        elif selected=="Sensor Error": alerts=[a for a in alerts if "SENSOR ERROR" in a.title.upper() or "SENSOR_ERROR" in a.detail.upper()]
-        if search: alerts=[a for a in alerts if search in (a.title+" "+a.tank+" "+a.detail).casefold()]
-        for a in alerts:
-            frame=card(); frame.setMinimumHeight(118); row=QHBoxLayout(frame); row.setContentsMargins(16,14,16,14); row.setSpacing(14)
-            col=PALETTE["red"] if a.severity=="Critical" else PALETTE["orange"] if a.severity=="Warning" else PALETTE["blue"]
-            icon=label("!"); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(38,38); icon.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:12px;font-size:17px;font-weight:700;"); row.addWidget(icon,0,Qt.AlignmentFlag.AlignTop)
-            content=QVBoxLayout(); content.setSpacing(6); title=label(a.title); title.setStyleSheet("font-size:14px;font-weight:700;color:#102A43;"); content.addWidget(title)
-            content.addWidget(label(f"{a.tank}   ·   {a.time}","muted"))
-            message=QFrame(); message.setObjectName("alertMessage"); message_layout=QVBoxLayout(message); message_layout.setContentsMargins(11,8,11,8)
-            detail=label(a.detail,"alertDetail"); detail.setWordWrap(True); detail.setMinimumWidth(280); detail.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred); message_layout.addWidget(detail); content.addWidget(message); row.addLayout(content,1)
-            actions=QVBoxLayout(); actions.setSpacing(10); state="Resolved" if a.resolved else "Acknowledged" if a.acknowledged else "New"; badge=label(f"{a.severity} · {state}" if not a.resolved else state); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); badge.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:9px;padding:7px 9px;font-size:11px;font-weight:700;"); actions.addWidget(badge,0,Qt.AlignmentFlag.AlignRight)
-            if not a.resolved:
-                if not a.acknowledged and self.acknowledgement_supported:
-                    acknowledge_button=make_button("Acknowledge"); acknowledge_button.clicked.connect(lambda checked=False,x=a:self.acknowledge(x)); actions.addWidget(acknowledge_button,0,Qt.AlignmentFlag.AlignRight)
-                button=make_button("Mark resolved"); button.clicked.connect(lambda checked=False,x=a:self.resolve(x)); actions.addWidget(button,0,Qt.AlignmentFlag.AlignRight)
-            actions.addStretch(); row.addLayout(actions); self.list.addWidget(frame)
-        if not alerts:
-            empty=card(); empty_layout=QVBoxLayout(empty); empty_layout.setContentsMargins(22,20,22,20)
-            empty_layout.addWidget(label("No matching alerts","sectionTitle")); empty_layout.addWidget(label("Try another filter or search term.","muted")); self.list.addWidget(empty)
-        self.list.addStretch(1)
+        active=[a for a in alerts if not a.resolved]
+        grouped=self._group_active(active)
+        self.summary_values["active"].setText(str(len(grouped)))
+        self.summary_values["critical"].setText(str(sum(group[0].severity=="Critical" for group in grouped)))
+        self.summary_values["warning"].setText(str(sum(group[0].severity=="Warning" for group in grouped)))
+        self.summary_values["info"].setText(str(sum(group[0].severity=="Info" for group in grouped)))
+        self.summary_values["history"].setText(str(len(alerts)))
+        status=self.status_filter.currentText(); severity=self.severity_filter.currentText(); query=self.alert_search.text().strip().casefold()
+        if status=="Active incidents": rows=grouped
+        elif status=="Acknowledged": rows=[group for group in grouped if group[0].acknowledged]
+        elif status=="Resolved history": rows=[(a,[a]) for a in alerts if a.resolved]
+        elif status=="Sensor errors": rows=[group for group in grouped if "SENSOR ERROR" in group[0].title.upper() or "SENSOR_ERROR" in group[0].detail.upper()]
+        else: rows=grouped+[(a,[a]) for a in alerts if a.resolved]
+        if severity!="All severities": rows=[group for group in rows if group[0].severity==severity]
+        if query: rows=[group for group in rows if query in (group[0].title+" "+group[0].tank+" "+group[0].detail).casefold()]
+        signature=(tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.resolved,a.acknowledged) for a in alerts),status,severity,query,tuple(tuple(a.alert_id for a in group[1]) for group in rows))
+        if signature==self._last_table_signature: return
+        self._last_table_signature=signature
+        self.table.clearSpans(); self.table.setRowCount(len(rows))
+        for index,(incident,members) in enumerate(rows):
+            color=PALETTE["red"] if incident.severity=="Critical" else PALETTE["orange"] if incident.severity=="Warning" else PALETTE["blue"]
+            severity_item=QTableWidgetItem(incident.severity.upper()); severity_item.setForeground(QColor(color)); severity_item.setToolTip(incident.severity); self.table.setItem(index,0,severity_item)
+            title=incident.title+(f"  ·  {len(members)} matching records" if len(members)>1 else "")
+            short_detail=incident.detail if len(incident.detail)<=64 else incident.detail[:61]+"…"
+            incident_item=QTableWidgetItem(f"{title}  —  {short_detail}"); incident_item.setToolTip(incident.detail); self.table.setItem(index,1,incident_item)
+            device=re.search(r"(?:Device\s+|\bfrom\s+)([\w.-]+)\s+(?:reported|since)",incident.detail,re.IGNORECASE)
+            tank_item=QTableWidgetItem(incident.tank+(f"  ·  {device.group(1)}" if device else "")); tank_item.setToolTip(incident.detail); self.table.setItem(index,2,tank_item)
+            self.table.setItem(index,3,QTableWidgetItem(incident.time))
+            state="Resolved" if incident.resolved else "Acknowledged" if incident.acknowledged else "New"
+            state_item=QTableWidgetItem(state); state_item.setForeground(QColor(PALETTE["muted"] if incident.resolved else PALETTE["green"] if incident.acknowledged else color)); self.table.setItem(index,4,state_item)
+            actions=QWidget(); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(4,4,4,4); actions_layout.setSpacing(6)
+            if not incident.resolved:
+                if not incident.acknowledged and self.acknowledgement_supported:
+                    acknowledge=QPushButton("Acknowledge"); acknowledge.clicked.connect(lambda checked=False,items=list(members):self.acknowledge_group(items)); actions_layout.addWidget(acknowledge)
+                resolve=QPushButton("Resolve"); resolve.setObjectName("primary"); resolve.clicked.connect(lambda checked=False,items=list(members):self.resolve_group(items)); actions_layout.addWidget(resolve)
+            else: actions_layout.addWidget(label("—","muted"))
+            self.table.setCellWidget(index,5,actions); self.table.setRowHeight(index,52)
+        if not rows:
+            self.table.setRowCount(1); empty=QTableWidgetItem("No incidents match these filters."); empty.setForeground(QColor(PALETTE["muted"])); self.table.setItem(0,0,empty); self.table.setSpan(0,0,1,6); self.table.setRowHeight(0,64)
+
+    @staticmethod
+    def _group_active(alerts):
+        groups={}
+        for alert in alerts:
+            device=re.search(r"Device\s+([\w.-]+)\s+reported",alert.detail,re.IGNORECASE)
+            title=alert.title.casefold().strip()
+            if "low water" in title or title in {"low","water level low"}: title="low water"
+            elif "critical water" in title or title in {"critical","water level critical"}: title="critical water"
+            fingerprint=(title,alert.tank.casefold(),"tank-level" if title in {"low water","critical water"} else device.group(1).casefold() if device else alert.detail.strip().casefold())
+            groups.setdefault(fingerprint,[]).append(alert)
+        return [(members[0],members) for members in groups.values()]
+
     def resolve(self,alert):
         try:
             self.repo.resolve_alert(alert.alert_id); self.refresh()
             if self.changed: self.changed()
         except Exception as exc: QMessageBox.critical(self,"Could not resolve alert",str(exc))
+
+    def resolve_group(self,alerts):
+        try:
+            for alert in alerts: self.repo.resolve_alert(alert.alert_id)
+            self.refresh()
+            if self.changed: self.changed()
+        except Exception as exc: QMessageBox.critical(self,"Could not resolve incident",str(exc))
 
     def acknowledge(self,alert):
         try:
@@ -1981,24 +2143,32 @@ class AlertsPage(QWidget):
             if self.changed: self.changed()
         except Exception as exc: QMessageBox.critical(self,"Could not acknowledge alert",str(exc))
 
+    def acknowledge_group(self,alerts):
+        try:
+            for alert in alerts: self.repo.acknowledge_alert(alert.alert_id)
+            self.refresh()
+            if self.changed: self.changed()
+        except Exception as exc: QMessageBox.critical(self,"Could not acknowledge incident",str(exc))
+
 
 class SwimsWindow(QMainWindow):
     def __init__(self, repo: AssetRepository, demo: bool, username: str = "Michael"):
         super().__init__(); self.repo=repo; self.demo=demo; self.username=username; self.setWindowTitle("SWIMS · Smart Water Infrastructure Management System")
-        available=QApplication.primaryScreen().availableGeometry(); width=max(900,min(1440,available.width()-32)); height=max(620,min(900,available.height()-48))
-        self.setMinimumSize(min(980,width),min(660,height)); self.resize(width,height)
+        available=QApplication.primaryScreen().availableGeometry(); width=max(760,min(1440,available.width()-32)); height=max(620,min(900,available.height()-48))
+        self.setMinimumSize(min(760,width),min(660,height)); self.resize(width,height)
         shell=QWidget(); self.setCentralWidget(shell); outer=QHBoxLayout(shell); outer.setContentsMargins(0,0,0,0); outer.setSpacing(0)
-        sidebar=QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(226); sl=QVBoxLayout(sidebar); sl.setContentsMargins(15,22,15,16); sl.setSpacing(5)
-        brand=QHBoxLayout(); mark=QLabel("≈"); mark.setAlignment(Qt.AlignmentFlag.AlignCenter); mark.setFixedSize(38,38); mark.setStyleSheet("background:#1687D9;color:white;border-radius:12px;font-size:27px;font-weight:700;"); brand.addWidget(mark); names=QVBoxLayout(); n=QLabel("SWIMS"); n.setStyleSheet("color:white;font-size:17px;font-weight:800;letter-spacing:1px;"); names.addWidget(n); sub=QLabel("WATER OPERATIONS"); sub.setStyleSheet("color:#91A9BB;font-size:8px;letter-spacing:1px;"); names.addWidget(sub); brand.addLayout(names); brand.addStretch(); sl.addLayout(brand); sl.addSpacing(26)
-        cap=QLabel("WORKSPACE"); cap.setStyleSheet("color:#7891A5;font-size:9px;font-weight:700;letter-spacing:1.2px;padding-left:12px;"); sl.addWidget(cap); sl.addSpacing(7)
-        self.stack=QStackedWidget(); self.nav_buttons=[]; self.pages=[]
+        sidebar=QFrame(); self.sidebar=sidebar; sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(226); sl=QVBoxLayout(sidebar); sl.setContentsMargins(15,22,15,16); sl.setSpacing(5)
+        brand=QHBoxLayout(); mark=QLabel("≈"); mark.setAlignment(Qt.AlignmentFlag.AlignCenter); mark.setFixedSize(38,38); mark.setStyleSheet("background:#1687D9;color:white;border-radius:12px;font-size:27px;font-weight:700;"); brand.addWidget(mark); names=QVBoxLayout(); n=QLabel("SWIMS"); n.setStyleSheet("color:white;font-size:17px;font-weight:800;letter-spacing:1px;"); names.addWidget(n); sub=QLabel("WATER OPERATIONS"); sub.setStyleSheet("color:#91A9BB;font-size:8px;letter-spacing:1px;"); names.addWidget(sub); self.sidebar_brand_labels=(n,sub); brand.addLayout(names); brand.addStretch(); sl.addLayout(brand); sl.addSpacing(26)
+        cap=QLabel("WORKSPACE"); self.sidebar_caption=cap; cap.setStyleSheet("color:#7891A5;font-size:9px;font-weight:700;letter-spacing:1.2px;padding-left:12px;"); sl.addWidget(cap); sl.addSpacing(7)
+        self.stack=QStackedWidget(); self.nav_buttons=[]; self.pages=[]; self.nav_icons={}
         names=[("⌂","Dashboard"),("▤","Communities"),("◉","Tank management"),("◌","Sensors"),("!","Alerts"),("↕","Transactions"),("⚙","Equipment"),("◍","Valves"),("▣","Maintenance"),("♙","Technicians"),("▥","Reports"),("●","Profile & settings")]
         for icon,title in names:
-            b=QPushButton(f"{icon}    {title}"); b.setObjectName("nav"); b.setProperty("selected",title=="Dashboard"); b.clicked.connect(lambda checked=False,x=title:self.navigate(x)); sl.addWidget(b); self.nav_buttons.append((title,b))
-        sl.addStretch(); profile=QFrame(); profile.setStyleSheet("background:#1B3A53;border-radius:12px;"); pl=QHBoxLayout(profile); pl.setContentsMargins(10,10,10,10); avatar=QLabel(username[:2].upper()); avatar.setAlignment(Qt.AlignmentFlag.AlignCenter); avatar.setFixedSize(34,34); avatar.setStyleSheet("background:#2E607D;color:white;border-radius:17px;font-weight:700;"); pl.addWidget(avatar); ptxt=QVBoxLayout(); pn=QLabel(username); pn.setStyleSheet("color:white;font-size:11px;font-weight:600;"); pr=QLabel("System operator"); pr.setStyleSheet("color:#91A9BB;font-size:10px;"); ptxt.addWidget(pn); ptxt.addWidget(pr); pl.addLayout(ptxt); sl.addWidget(profile); outer.addWidget(sidebar)
+            b=QPushButton(f"{icon}    {title}"); b.setObjectName("nav"); b.setProperty("navIcon",icon); b.setProperty("selected",title=="Dashboard"); b.clicked.connect(lambda checked=False,x=title:self.navigate(x)); sl.addWidget(b); self.nav_buttons.append((title,b)); self.nav_icons[title]=icon
+        sl.addStretch(); profile=QFrame(); self.sidebar_profile=profile; profile.setStyleSheet("background:#1B3A53;border-radius:12px;"); pl=QHBoxLayout(profile); pl.setContentsMargins(10,10,10,10); avatar=QLabel(username[:2].upper()); avatar.setAlignment(Qt.AlignmentFlag.AlignCenter); avatar.setFixedSize(34,34); avatar.setStyleSheet("background:#2E607D;color:white;border-radius:17px;font-weight:700;"); pl.addWidget(avatar); ptxt=QVBoxLayout(); pn=QLabel(username); pn.setStyleSheet("color:white;font-size:11px;font-weight:600;"); pr=QLabel("System operator"); pr.setStyleSheet("color:#91A9BB;font-size:10px;"); ptxt.addWidget(pn); ptxt.addWidget(pr); self.sidebar_profile_labels=(pn,pr); pl.addLayout(ptxt); sl.addWidget(profile); outer.addWidget(sidebar)
         body=QWidget(); bl=QVBoxLayout(body); bl.setContentsMargins(27,20,27,20); bl.setSpacing(18)
         top=QHBoxLayout(); breadcrumb=QLabel("Operations  /  <b>Dashboard</b>"); breadcrumb.setStyleSheet("color:#8295A6;"); top.addWidget(breadcrumb); top.addStretch(); self.conn=QLabel("●  DEMO DATA" if demo else "●  POSTGRESQL CONNECTED"); self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.addWidget(self.conn); self.theme_button=QPushButton("◐  Dark mode"); self.theme_button.setCheckable(True); self.theme_button.toggled.connect(self.toggle_theme); top.addWidget(self.theme_button); self.alert_button=QPushButton("♧  0"); self.alert_button.clicked.connect(lambda:self.navigate("Alerts")); top.addWidget(self.alert_button); bl.addLayout(top)
         self.device_conn=QLabel("ESP32 DISCONNECTED"); self.device_conn.setStyleSheet("color:#B7791F;background:#FFF4DE;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;"); top.insertWidget(2,self.device_conn)
+        self._connection_text=self.conn.text(); self._device_status_text=self.device_conn.text()
         self.telemetry_details_button=QPushButton("Telemetry details"); self.telemetry_details_button.clicked.connect(self.show_telemetry_diagnostics); top.insertWidget(3,self.telemetry_details_button)
         self.page_stack=QStackedWidget(); bl.addWidget(self.page_stack,1); outer.addWidget(body,1); self.breadcrumb=breadcrumb
         self.dashboard=DashboardPage(repo,username); self.dashboard.view_all_button.clicked.connect(lambda:self.navigate("Alerts")); self.tanks=TanksPage(repo,self.refresh_dashboard); self.alerts=AlertsPage(repo,self.update_alert_badge)
@@ -2025,7 +2195,7 @@ class SwimsWindow(QMainWindow):
         try: self._device_freshness_seconds=max(1,int(os.environ.get("SWIMS_DEVICE_STALE_SECONDS","60")))
         except ValueError: self._device_freshness_seconds=60
         self._telemetry_ui_timer=QTimer(self); self._telemetry_ui_timer.setSingleShot(True)
-        self._telemetry_ui_timer.setInterval(500); self._telemetry_ui_timer.timeout.connect(self.refresh_telemetry_pages)
+        self._telemetry_ui_timer.setInterval(2500); self._telemetry_ui_timer.timeout.connect(self.refresh_telemetry_pages)
         self.persistence_worker=None
         if isinstance(self.repo,PostgresRepository):
             self.persistence_worker=TelemetryPersistenceWorker(self.repo._connection_config)
@@ -2058,12 +2228,13 @@ class SwimsWindow(QMainWindow):
 
     def handle_persistence_connection(self,connected,message):
         if not connected:
-            self.conn.setText("●  DATABASE WRITER RECONNECTING")
+            self._connection_text="●  DATABASE WRITER RECONNECTING"
             self.conn.setStyleSheet("color:#B93F49;background:#FFF2F3;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
             logging.getLogger("swims.telemetry").error("Telemetry writer connection state: %s",message)
         else:
-            self.conn.setText("●  POSTGRESQL CONNECTED")
+            self._connection_text="●  POSTGRESQL CONNECTED"
             self.conn.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
+        self._sync_header_responsive()
         self.conn.setToolTip(message)
 
     def handle_persistence_result(self,payload,saved,saved_monotonic,diagnostic):
@@ -2074,7 +2245,7 @@ class SwimsWindow(QMainWindow):
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
             self.dashboard.update_live_persistence(True)
-            self._schedule_telemetry_refresh()
+            self._schedule_telemetry_refresh(normalize_device_status(payload.get("status")) in {"CRITICAL","SENSOR_ERROR"})
         else:
             self._last_telemetry_diagnostic=diagnostic
             self._device_save_errors[device_id]=f"{diagnostic['category']}: {diagnostic['message']}"
@@ -2082,31 +2253,34 @@ class SwimsWindow(QMainWindow):
             logging.getLogger("swims.telemetry").error("Telemetry persistence failed: %s",diagnostic)
         self.refresh_device_status()
 
-    def _schedule_telemetry_refresh(self):
-        if not self._telemetry_ui_timer.isActive(): self._telemetry_ui_timer.start()
+    def _schedule_telemetry_refresh(self, immediate=False):
+        if immediate:
+            self._telemetry_ui_timer.stop(); self._telemetry_ui_timer.start(0)
+        elif not self._telemetry_ui_timer.isActive(): self._telemetry_ui_timer.start()
 
     def refresh_telemetry_pages(self):
         try:
             data={"tanks":self.repo.tanks(),"alerts":self.repo.alerts(),"communities":self.repo.communities()}
-            self.conn.setText("●  DEMO DATA" if self.demo else "●  POSTGRESQL CONNECTED")
+            self._connection_text="●  DEMO DATA" if self.demo else "●  POSTGRESQL CONNECTED"; self._sync_header_responsive()
             self.dashboard.refresh(include_non_telemetry=False,data=data)
             self.alerts.refresh(data["alerts"])
             self.update_alert_badge(data["alerts"])
             current=self.page_stack.currentWidget()
-            if current is self.tanks: self.tanks.refresh()
+            if current is self.tanks: self.tanks.refresh(data["tanks"])
             sensors=self.page_map.get("Sensors")
             if current is sensors and isinstance(sensors,GenericPage): sensors.refresh()
         except Exception:
-            self.conn.setText("●  DATABASE REFRESH ERROR")
+            self._connection_text="●  DATABASE REFRESH ERROR"; self._sync_header_responsive()
             self.conn.setStyleSheet("color:#B93F49;background:#FFF2F3;border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
             logging.getLogger("swims.telemetry").exception("Telemetry page refresh failed")
 
     def set_device_status(self, text, message, active=False, error=False):
         color="#14835F" if active else "#B93F49" if error else "#B7791F"
         background="#E5F6EF" if active else "#FFF2F3" if error else "#FFF4DE"
-        self.device_conn.setText(text)
+        self._device_status_text=text; self.device_conn.setText(text)
         self.device_conn.setStyleSheet(f"color:{color};background:{background};border-radius:9px;padding:7px 10px;font-size:10px;font-weight:700;")
         self.device_conn.setToolTip(message)
+        self._sync_header_responsive()
 
     def handle_device_connection(self, state, message):
         self._serial_state=state
@@ -2166,7 +2340,7 @@ class SwimsWindow(QMainWindow):
             self.dashboard.update_live_persistence(True)
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
-            self._schedule_telemetry_refresh()
+            self._schedule_telemetry_refresh(status in {"CRITICAL","SENSOR_ERROR"})
             self.refresh_device_status()
         except Exception as exc:
             diagnostic=telemetry_error_diagnostic(exc)
@@ -2222,11 +2396,43 @@ class SwimsWindow(QMainWindow):
         self.tanks.filter.setCurrentText(current if current in ["All communities"]+available else "All communities")
         self.tanks.filter.blockSignals(False); self.tanks.refresh()
     def toggle_theme(self, dark: bool):
-        QApplication.instance().setStyleSheet(DARK_STYLE if dark else APP_STYLE)
+        app=QApplication.instance(); app.setProperty("swimsDarkMode",bool(dark)); app.setStyleSheet(DARK_STYLE if dark else APP_STYLE)
         QSettings("SWIMS","SWIMS").setValue("dark_mode",bool(dark))
         self.theme_button.setText("☼  Light mode" if dark else "◐  Dark mode")
+        self.theme_button.blockSignals(True); self.theme_button.setChecked(bool(dark)); self.theme_button.blockSignals(False)
+        self._sync_header_responsive()
+        self.dashboard.level_chart.update(); self.dashboard.usage_chart.update()
+        for level_bar in self.findChildren(QProgressBar): TanksPage._style_level_bar(level_bar)
         if hasattr(self,"settings") and self.settings.dark.isChecked()!=dark:
             self.settings.dark.blockSignals(True); self.settings.dark.setChecked(dark); self.settings.dark.blockSignals(False)
+
+    def resizeEvent(self,event):
+        compact=self.width()<1120
+        self.sidebar.setFixedWidth(72 if compact else 226)
+        self.sidebar_caption.setVisible(not compact)
+        self.sidebar_profile.layout().setContentsMargins(5 if compact else 10,8,5 if compact else 10,8)
+        for widget in (*self.sidebar_brand_labels,*self.sidebar_profile_labels): widget.setVisible(not compact)
+        for title,button in self.nav_buttons:
+            button.setText(self.nav_icons[title] if compact else f"{self.nav_icons[title]}    {title}")
+            button.setToolTip(title if compact else "")
+            button.setProperty("compact",compact); button.style().unpolish(button); button.style().polish(button)
+        self._sync_header_responsive()
+        super().resizeEvent(event)
+
+    def _sync_header_responsive(self):
+        compact=self.width()<1120
+        if compact:
+            self.conn.setText("●  DEMO" if self._connection_text.endswith("DEMO DATA") else "●  DB" if "CONNECTED" in self._connection_text else "●  DB !")
+        else: self.conn.setText(self._connection_text)
+        self.conn.setToolTip(self._connection_text)
+        if compact:
+            self.device_conn.setText("ESP32 ●" if getattr(self,"_serial_state","starting") in {"receiving","waiting"} else "ESP32 !")
+            self.telemetry_details_button.setText("Details")
+            self.theme_button.setText("☼" if self.theme_button.isChecked() else "◐")
+        else:
+            self.device_conn.setText(self._device_status_text); self.telemetry_details_button.setText("Telemetry details")
+            self.theme_button.setText("☼  Light mode" if self.theme_button.isChecked() else "◐  Dark mode")
+        self.device_conn.setToolTip(self._device_status_text)
 
 
 def load_local_environment(path: Optional[Path] = None) -> None:

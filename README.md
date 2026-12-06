@@ -10,6 +10,7 @@ SWIMS is a final-year object-oriented programming project. It uses PostgreSQL fo
 - Community and tank management with add, edit, delete, search, and filtering
 - Sensor, transaction, equipment, valve, maintenance, and technician record management
 - Alert messages with severity, acknowledgement, and resolution actions
+- Incident triage groups duplicate active tank-level records while retaining all historical records
 - PDF and Excel reports for usage, tank status, alerts, and maintenance
 - Light and dark appearance options
 - PostgreSQL persistence and sample-data demo mode
@@ -60,7 +61,7 @@ ESP32 persistence also requires the manually applied [telemetry migration](docs/
 
 ## ESP32 serial connection
 
-Install dependencies with `py -m pip install -r requirements.txt`, then set `SWIMS_SERIAL_PORT` and `SWIMS_SERIAL_BAUD` in `.env` if the device does not use `COM6` and `115200`. `SWIMS_DEVICE_STALE_SECONDS` configures the stale threshold (default: 60 seconds). Register the device code in **Sensors** and link it to the tank it measures. The device sends newline-delimited JSON telemetry. The status indicator distinguishes an open listener, recent device messages, successful database saves, stale readings, and serial errors. Stale alerts require telemetry persistence migration 001.
+Install dependencies with `py -m pip install -r requirements.txt`, then set `SWIMS_SERIAL_PORT` and `SWIMS_SERIAL_BAUD` in `.env` if the device does not use `COM6` and `115200`. `SWIMS_DEVICE_STALE_SECONDS` configures the stale threshold (default: 60 seconds). `SWIMS_LOW_WATER_RECOVERY_PERCENT` keeps an active low-water warning in place until the reading recovers above the configured percentage (default: 40%). Register the device code in **Sensors** and link it to the tank it measures. The device sends newline-delimited JSON telemetry. The status indicator distinguishes an open listener, recent device messages, successful database saves, stale readings, and serial errors. Stale alerts require telemetry persistence migration 001.
 
 Windows grants a serial port to one program at a time. Close Arduino Serial Monitor and any other serial terminal before starting SWIMS. SWIMS keeps the port open while its background reader is active, so close SWIMS before running a standalone `py -c "import serial; ..."` diagnostic. If opening the port returns **Access is denied**, another program still has it open; close that program and reconnect. The port can be listed while it is in use, so seeing `COM6` in `list_ports` does not mean it is available to open.
 
