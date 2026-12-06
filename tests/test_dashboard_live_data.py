@@ -112,9 +112,35 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         self.assertEqual(page.summary_values[0].text(),str(len(repository.records("maintenance"))))
         self.assertIsNotNone(page.status_filter)
+        self.assertIsNone(page.table)
+        self.assertGreater(page.records_grid.count(),0)
         if page.status_filter.count()>1:
             page.status_filter.setCurrentIndex(1)
-            self.assertTrue(any(page.table.isRowHidden(row) for row in range(page.table.rowCount())))
+            self.assertTrue(any(frame.isHidden() for frame,_,_ in page.card_items))
+
+    def test_asset_modules_use_domain_cards_and_transactions_keep_a_data_table(self):
+        repository=main.DemoRepository()
+        for category in ("sensors","equipment","valves","maintenance","technicians"):
+            with self.subTest(category=category):
+                page=main.GenericPage(repository,category,category.title(),"Operational records",main.RECORD_SCHEMAS[category])
+                self.assertIsNone(page.table)
+                self.assertGreater(len(page.card_items),0)
+                page.search.setText("no matching item")
+                self.assertTrue(all(frame.isHidden() for frame,_,_ in page.card_items))
+        transactions=main.GenericPage(repository,"transactions","Transactions","Saved activity",main.RECORD_SCHEMAS["transactions"])
+        self.assertIsNotNone(transactions.table)
+
+    def test_card_modules_relayout_without_duplicate_grid_items(self):
+        page=main.GenericPage(main.DemoRepository(),"sensors","Sensors","Field devices",main.RECORD_SCHEMAS["sensors"])
+        count=len(page.card_items)
+        old_frames=[frame for frame,_,_ in page.card_items]
+        page.refresh()
+        self.assertTrue(all(frame.isHidden() for frame in old_frames))
+        count=len(page.card_items)
+        page.resize(1200,800); self.app.processEvents(); page._layout_cards()
+        self.assertEqual(page.records_grid.count(),count)
+        page.resize(700,700); self.app.processEvents(); page._layout_cards()
+        self.assertEqual(page.records_grid.count(),count)
 
     def test_window_collapses_navigation_and_applies_dark_styles_to_tank_controls(self):
         settings=main.QSettings("SWIMS","SWIMS"); prior=settings.value("dark_mode",False,type=bool)

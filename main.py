@@ -1353,6 +1353,7 @@ QScrollArea {{ border: none; background: transparent; }}
 
 DARK_STYLE = APP_STYLE + f"""
 QMainWindow, QDialog, QWidget {{ background: #101D29; color: #E6EEF5; }}
+QWidget#pageCanvas {{ background: #101D29; }}
 QFrame#card {{ background: #182A39; border: 1px solid #294052; }}
 QFrame#alertMessage {{ background: #203444; }}
 QLabel#pageTitle, QLabel#sectionTitle, QLabel#metricValue, QLabel#summaryValue {{ color: #F0F6FA; }}
@@ -1531,7 +1532,7 @@ class DashboardPage(QWidget):
         shell=QVBoxLayout(self); shell.setContentsMargins(0,0,0,0)
         self.content_scroll=QScrollArea(); self.content_scroll.setWidgetResizable(True); self.content_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.content_widget=QWidget(); self.content_scroll.setWidget(self.content_widget); shell.addWidget(self.content_scroll)
+        self.content_widget=QWidget(); self.content_widget.setObjectName("pageCanvas"); self.content_scroll.setWidget(self.content_widget); shell.addWidget(self.content_scroll)
         root = QVBoxLayout(self.content_widget); root.setContentsMargins(0, 0, 8, 8); root.setSpacing(16)
         top = QHBoxLayout(); top.addWidget(section_heading(f"Welcome, {self.username} 👋", "Here’s what’s happening across your water network.")); top.addStretch()
         live = QLabel("●  SAMPLE DATA" if isinstance(repo,DemoRepository) else "●  DATABASE DATA"); live.setStyleSheet("color:#14835F;background:#E5F6EF;border-radius:10px;padding:8px 12px;font-size:11px;font-weight:700;"); top.addWidget(live,0,Qt.AlignmentFlag.AlignTop); root.addLayout(top)
@@ -1948,32 +1949,109 @@ class GenericPage(QWidget):
         if self.status_filter:
             filter_row.addWidget(label("Filter by type" if category=="transactions" else "Filter by status","muted")); self.status_filter.addItem("All types" if category=="transactions" else "All statuses"); filter_row.addWidget(self.status_filter); self.status_filter.currentIndexChanged.connect(self._filter)
             filter_row.addStretch(); root.addLayout(filter_row)
-        table_card=card(); card_layout=QVBoxLayout(table_card); card_layout.setContentsMargins(8,8,8,8)
-        self.table=QTableWidget(0,len(headers)+1); self.table.setHorizontalHeaderLabels([*headers,"ACTIONS"])
-        self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(len(headers),QHeaderView.ResizeMode.Fixed); self.table.horizontalHeader().resizeSection(len(headers),164)
-        card_layout.addWidget(self.table); root.addWidget(table_card,1)
+        self.card_categories={"sensors","equipment","valves","maintenance","technicians"}
+        self.table=None; self.card_items=[]
+        if category in self.card_categories:
+            self.records_scroll=QScrollArea(); self.records_scroll.setWidgetResizable(True); self.records_scroll.setFrameShape(QFrame.Shape.NoFrame); self.records_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.records_host=QWidget(); self.records_host.setObjectName("pageCanvas"); self.records_grid=QGridLayout(self.records_host); self.records_grid.setContentsMargins(2,2,8,8); self.records_grid.setHorizontalSpacing(12); self.records_grid.setVerticalSpacing(12); self.records_grid.setAlignment(Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft); self.records_scroll.setWidget(self.records_host); root.addWidget(self.records_scroll,1)
+        else:
+            table_card=card(); card_layout=QVBoxLayout(table_card); card_layout.setContentsMargins(8,8,8,8)
+            self.table=QTableWidget(0,len(headers)+1); self.table.setHorizontalHeaderLabels([*headers,"ACTIONS"])
+            self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
+            self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            self.table.horizontalHeader().setSectionResizeMode(len(headers),QHeaderView.ResizeMode.Fixed); self.table.horizontalHeader().resizeSection(len(headers),164)
+            card_layout.addWidget(self.table); root.addWidget(table_card,1)
         self.search.textChanged.connect(self._filter); self.refresh()
     def refresh(self):
-        rows=self.repo.records(self.category); self.table.setRowCount(len(rows))
+        rows=self.repo.records(self.category)
         self._refresh_summary(rows)
         if self.status_filter:
             all_value="All types" if self.category=="transactions" else "All statuses"
             current=self.status_filter.currentText(); values=sorted({fields[status_index] for _,fields in rows if len(fields)>status_index and fields[status_index].strip()})
             self.status_filter.blockSignals(True); self.status_filter.clear(); self.status_filter.addItem(all_value); self.status_filter.addItems(values); self.status_filter.setCurrentText(current if current in values else all_value); self.status_filter.blockSignals(False)
+        if self.table is None:
+            self._refresh_cards(rows)
+            self._filter(self.search.text())
+            return
+        self.table.setRowCount(len(rows))
         for row,(record_id,fields) in enumerate(rows):
             for column,value in enumerate(fields):
                 item=QTableWidgetItem(str(value)); item.setData(Qt.ItemDataRole.UserRole,record_id); self.table.setItem(row,column,item)
-            actions=QWidget(); actions.setObjectName("tableActions"); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(3,4,3,4); actions_layout.setSpacing(5)
-            edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,i=record_id,f=list(fields):self.edit_record(i,f)); delete.clicked.connect(lambda checked=False,i=record_id:self.delete_record(i)); actions_layout.addWidget(edit); actions_layout.addWidget(delete)
+            actions=self._record_actions(record_id,fields)
             self.table.setCellWidget(row,len(self.headers),actions); self.table.setRowHeight(row,56)
         self._filter(self.search.text())
+
+    def _record_actions(self,record_id,fields):
+        actions=QWidget(); actions.setObjectName("tableActions"); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(3,4,3,4); actions_layout.setSpacing(5)
+        edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,i=record_id,f=list(fields):self.edit_record(i,f)); delete.clicked.connect(lambda checked=False,i=record_id:self.delete_record(i)); actions_layout.addWidget(edit); actions_layout.addWidget(delete)
+        return actions
+
+    def _refresh_cards(self,rows):
+        while self.records_grid.count():
+            item=self.records_grid.takeAt(0)
+            if item.widget(): item.widget().hide(); item.widget().deleteLater()
+        self.card_items=[]
+        maintenance=self.repo.records("maintenance") if self.category=="technicians" else []
+        if not rows:
+            empty=card(); empty.setMinimumHeight(120); empty_box=QVBoxLayout(empty); empty_box.addWidget(label(f"No {self.title.lower()} records yet","sectionTitle")); empty_box.addWidget(label("Use the action above to add the first record.","muted")); self.records_grid.addWidget(empty,0,0); self.card_items.append((empty,"","")); return
+        for record_id,fields in rows:
+            frame=card(); frame.setMinimumHeight(168); frame.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
+            box=QVBoxLayout(frame); box.setContentsMargins(17,15,17,15); box.setSpacing(8)
+            heading=QHBoxLayout(); heading.setSpacing(10); status_index={"sensors":4,"equipment":3,"valves":2,"maintenance":3}.get(self.category)
+            title=fields[0] if fields else "Record"
+            if self.category=="technicians":
+                full_name=" ".join(fields[:2]).strip(); title=full_name or title
+                initials="".join(part[0] for part in full_name.split()[:2]).upper() or "T"
+                avatar=label(initials); avatar.setAlignment(Qt.AlignmentFlag.AlignCenter); avatar.setFixedSize(40,40); avatar.setStyleSheet("background:#DDF3F4;color:#087E8B;border-radius:20px;font-size:13px;font-weight:700;"); heading.addWidget(avatar)
+            else:
+                icon_text={"sensors":"◉","equipment":"▣","valves":"↔","maintenance":"⚒"}.get(self.category,"•")
+                icon=label(icon_text); icon.setAlignment(Qt.AlignmentFlag.AlignCenter); icon.setFixedSize(36,36); icon.setStyleSheet("background:#EAF4FA;color:#1687D9;border-radius:11px;font-size:16px;font-weight:700;"); heading.addWidget(icon)
+            title_label=label(title,"sectionTitle"); title_label.setWordWrap(True); heading.addWidget(title_label,1)
+            state=fields[status_index].strip() if status_index is not None and len(fields)>status_index else ""
+            if state:
+                normalized=state.casefold(); state_color=PALETTE["green"] if normalized in {"active","online","open","operational","completed"} else PALETTE["red"] if any(word in normalized for word in ("fault","critical","overdue")) else PALETTE["orange"]
+                badge=label(state.replace("_"," ").title()); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); badge.setStyleSheet(f"color:{state_color};background:#18{state_color[1:]};border-radius:8px;padding:6px 8px;font-size:10px;font-weight:700;"); heading.addWidget(badge)
+            box.addLayout(heading)
+            details=QVBoxLayout(); details.setSpacing(4)
+            if self.category=="sensors":
+                details.addWidget(label(f"{fields[1]}  ·  {fields[2]}","muted"))
+                reading=fields[3].strip() or "No readings recorded yet"
+                details.addWidget(label(reading,"muted"))
+            elif self.category=="equipment":
+                details.addWidget(label(fields[1],"muted")); details.addWidget(label(f"Tank  ·  {fields[2]}","muted")); details.addWidget(label(f"Installed  ·  {fields[4]}","muted"))
+            elif self.category=="valves":
+                details.addWidget(label(f"Tank  ·  {fields[1]}","muted")); details.addWidget(label(f"Installed  ·  {fields[3]}","muted"))
+            elif self.category=="maintenance":
+                details.addWidget(label(f"{fields[0]}  ·  {fields[1]}","muted")); details.addWidget(label(f"Technician  ·  {fields[2]}","muted")); details.addWidget(label(f"Scheduled  ·  {fields[4]}","muted"))
+                if len(fields)>5 and fields[5].strip():
+                    notes=label(fields[5],"muted"); notes.setWordWrap(True); details.addWidget(notes)
+            else:
+                assigned=sum(len(row)>2 and row[2].strip().casefold()==title.casefold() for _,row in maintenance)
+                details.addWidget(label(f"{fields[4] or 'Specialization not recorded'}","muted")); details.addWidget(label(f"Phone  ·  {fields[2]}","muted")); details.addWidget(label(f"Email  ·  {fields[3]}","muted")); details.addWidget(label(f"{assigned} linked work order"+("s" if assigned!=1 else ""),"muted"))
+            box.addLayout(details,1)
+            actions=self._record_actions(record_id,fields); box.addWidget(actions,0,Qt.AlignmentFlag.AlignRight)
+            searchable=" ".join(str(value) for value in fields).casefold()
+            self.card_items.append((frame,searchable,state.casefold()))
+        self._layout_cards()
+
+    def _layout_cards(self):
+        columns=2 if self.records_scroll.viewport().width()>=860 else 1
+        while self.records_grid.count(): self.records_grid.takeAt(0)
+        for index,(frame,_,_) in enumerate(self.card_items): self.records_grid.addWidget(frame,index//columns,index%columns)
+        for column in range(2): self.records_grid.setColumnStretch(column,1 if column<columns else 0)
+
+    def resizeEvent(self,event):
+        if self.table is None and hasattr(self,"records_scroll"): self._layout_cards()
+        super().resizeEvent(event)
     def _filter(self,query):
         query=query.casefold() if isinstance(query,str) else self.search.text().casefold()
         selected=self.status_filter.currentText() if self.status_filter else ("All types" if self.category=="transactions" else "All statuses")
         status_index={"sensors":4,"equipment":3,"valves":2,"maintenance":3,"transactions":1}.get(self.category)
+        if self.table is None:
+            for frame,searchable,status in self.card_items:
+                frame.setVisible((not query or query in searchable) and (selected in {"All statuses","All types"} or selected.casefold()==status))
+            return
         for row in range(self.table.rowCount()):
             match=any(query in (self.table.item(row,col).text().casefold() if self.table.item(row,col) else "") for col in range(len(self.headers)))
             status_match=selected in {"All statuses","All types"} or status_index is None or (self.table.item(row,status_index) is not None and self.table.item(row,status_index).text()==selected)
