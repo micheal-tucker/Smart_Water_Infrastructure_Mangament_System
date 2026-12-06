@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import main
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLabel
 
 
 class FakeTelemetryCursor:
@@ -289,15 +289,23 @@ class TelemetryTests(unittest.TestCase):
 
     def test_successful_telemetry_refreshes_visible_tank_page(self):
         repository = main.DemoRepository()
+        stored_litres=next(t.level for t in repository.tanks() if t.name=="TNK-001")
         with patch.object(main.SerialWorker, "start", lambda self: None):
             window = main.SwimsWindow(repository, True, "Test operator")
         try:
             window.navigate("Tank management")
+            initial_live=window.tanks.table.cellWidget(0,1).findChild(QLabel,"liveSensorReading")
+            self.assertEqual(initial_live.text(),"ESP32: no live reading")
             window.handle_telemetry({"deviceId": "SEN-UL-001", "distanceCm": 42.5,
                                      "levelPercentage": 40, "status": "NORMAL", "validSamples":7})
 
-            level_cell = window.tanks.table.cellWidget(0, 1)
-            self.assertEqual(level_cell.layout().itemAt(0).widget().text(), "40%")
+            level_cell=window.tanks.table.cellWidget(0,1)
+            stored_level=level_cell.findChild(QLabel,"storedTankLevel")
+            live_level=level_cell.findChild(QLabel,"liveSensorReading")
+            self.assertEqual(stored_level.text(),"Tank record: 82%")
+            self.assertEqual(live_level.text(),"ESP32: 40.0% · 42.5 cm · NORMAL")
+            self.assertEqual(window.tanks.table.cellWidget(0,5).text().strip(),"Normal")
+            self.assertEqual(next(t.level for t in repository.tanks() if t.name=="TNK-001"),stored_litres)
         finally:
             window.close()
 

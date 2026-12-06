@@ -1419,27 +1419,45 @@ class DashboardPage(QWidget):
 class TanksPage(QWidget):
     def __init__(self, repo: AssetRepository, changed):
         super().__init__(); self.repo,self.changed=repo,changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(14)
+        self._live_telemetry={}
         self.status_options=["ACTIVE","MAINTENANCE"] if isinstance(repo,PostgresRepository) else ["Normal","Warning","Critical"]
         head=QHBoxLayout(); head.addWidget(section_heading("Tank management","Monitor levels, flow and connected equipment.")); head.addStretch(); self.search=QLineEdit(); self.search.setPlaceholderText("⌕  Search tanks..."); self.search.setMaximumWidth(220); self.filter=QComboBox(); self.filter.addItem("All communities"); self.filter.addItems([c.name for c in repo.communities()]); add=make_button("＋  Add tank",True); add.clicked.connect(self.add_tank); head.addWidget(self.search); head.addWidget(self.filter); head.addWidget(add); root.addLayout(head)
         summary=QHBoxLayout()
         self.summary_values=[]
-        for text,detail,color in [("0 tanks","Registered network tanks",PALETTE["blue"]),("0% average","Network fill level",PALETTE["green"]),("0 critical","Immediate follow-up",PALETTE["red"])]:
+        for text,detail,color in [("0 tanks","Registered network tanks",PALETTE["blue"]),("0% average","Stored tank-volume records",PALETTE["green"]),("0 critical","Immediate follow-up",PALETTE["red"])]:
             f=card(); l=QVBoxLayout(f); l.setContentsMargins(15,12,15,12); v=label(text); v.setStyleSheet(f"font-size:17px;font-weight:700;color:{color};"); l.addWidget(v); l.addWidget(label(detail,"muted")); summary.addWidget(f); self.summary_values.append(v)
         root.addLayout(summary)
-        self.table=QTableWidget(0,7); self.table.setHorizontalHeaderLabels(["TANK / COMMUNITY","LEVEL","CAPACITY","FLOW","VALVE","STATUS","ACTIONS"]); self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(6,QHeaderView.ResizeMode.Fixed); self.table.horizontalHeader().resizeSection(6,164)
+        self.table=QTableWidget(0,7); self.table.setHorizontalHeaderLabels(["TANK / COMMUNITY","TANK RECORD / LIVE SENSOR","CAPACITY","FLOW","VALVE","STATUS","ACTIONS"]); self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.table.setWordWrap(False); self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(6,QHeaderView.ResizeMode.Fixed); self.table.horizontalHeader().resizeSection(6,164)
         root.addWidget(self.table,1); self.search.textChanged.connect(self.refresh); self.filter.currentTextChanged.connect(self.refresh); self.refresh()
+
+    def update_live_telemetry(self,payload):
+        device_id=str(payload.get("deviceId","")).strip()
+        if device_id:
+            self._live_telemetry[device_id]={"status":normalize_device_status(payload.get("status")),
+                "distance":payload.get("distanceCm"),"percentage":payload.get("levelPercentage")}
 
     def refresh(self):
         query=self.search.text().lower(); community=self.filter.currentText(); tanks=[t for t in self.repo.tanks() if (not query or query in t.name.lower() or query in t.community.lower()) and (community=="All communities" or t.community==community)]
+        sensor_tanks={fields[0]:fields[2] for _,fields in self.repo.records("sensors") if len(fields)>2}
+        live_by_tank={sensor_tanks[device]:reading for device,reading in self._live_telemetry.items() if device in sensor_tanks}
         all_tanks=self.repo.tanks(); average=round(sum(t.percentage for t in all_tanks)/len(all_tanks)) if all_tanks else 0
         for widget,value in zip(self.summary_values,(f"{len(all_tanks):02d} tanks",f"{average}% average",f"{sum(t.health=='Critical' for t in all_tanks):02d} critical")): widget.setText(value)
         self.table.setRowCount(len(tanks))
         for r,t in enumerate(tanks):
             c=QWidget(); cl=QVBoxLayout(c); cl.setContentsMargins(8,5,8,5); cl.addWidget(label(t.name)); cl.addWidget(label(f"{t.community} · Updated {t.updated}","muted")); self.table.setCellWidget(r,0,c)
-            bar=QWidget(); bl=QVBoxLayout(bar); bl.setContentsMargins(8,10,8,10); pct=label(f"{t.percentage}%"); pct.setStyleSheet(f"color:{PALETTE['red'] if t.percentage<30 else PALETTE['orange'] if t.percentage<50 else PALETTE['green']};font-weight:700;"); bl.addWidget(pct); self.table.setCellWidget(r,1,bar)
+            bar=QWidget(); bl=QVBoxLayout(bar); bl.setContentsMargins(8,5,8,5); stored=label(f"Tank record: {t.percentage}%"); stored.setObjectName("storedTankLevel"); stored.setStyleSheet(f"color:{PALETTE['red'] if t.percentage<30 else PALETTE['orange'] if t.percentage<50 else PALETTE['green']};font-weight:700;"); bl.addWidget(stored)
+            live=live_by_tank.get(t.name)
+            if live is None:
+                live_text="ESP32: no live reading"
+            elif live["percentage"] is None:
+                live_text=f"ESP32: unavailable · {live['status']}"
+            else:
+                distance_text=f" · {float(live['distance']):.1f} cm" if live["distance"] is not None else ""
+                live_text=f"ESP32: {float(live['percentage']):.1f}%{distance_text} · {live['status']}"
+            sensor_level=label(live_text,"muted"); sensor_level.setObjectName("liveSensorReading"); bl.addWidget(sensor_level); self.table.setCellWidget(r,1,bar)
             self.table.setItem(r,2,QTableWidgetItem(f"{format_litres(t.capacity)} L")); self.table.setItem(r,3,QTableWidgetItem(f"{t.flow:g} L/min")); self.table.setItem(r,4,QTableWidgetItem("●  "+t.valve))
             badge=QLabel("  "+t.status.replace("_"," ").title()+"  "); color=PALETTE["green"] if t.health=="Normal" else PALETTE["orange"] if t.health=="Warning" else PALETTE["red"]; badge.setStyleSheet(f"color:{color};background:#18{color[1:]};border-radius:8px;padding:5px;font-weight:600;"); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); self.table.setCellWidget(r,5,badge)
-            actions=QWidget(); ar=QHBoxLayout(actions); ar.setContentsMargins(3,4,3,4); ar.setSpacing(5); edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,x=t:self.edit_tank(x)); delete.clicked.connect(lambda checked=False,x=t:self.delete_tank(x)); ar.addWidget(edit); ar.addWidget(delete); self.table.setCellWidget(r,6,actions); self.table.setRowHeight(r,62)
+            actions=QWidget(); ar=QHBoxLayout(actions); ar.setContentsMargins(3,4,3,4); ar.setSpacing(5); edit=QPushButton("Edit"); delete=QPushButton("Delete"); edit.setMinimumWidth(56); delete.setMinimumWidth(72); delete.setObjectName("danger"); edit.clicked.connect(lambda checked=False,x=t:self.edit_tank(x)); delete.clicked.connect(lambda checked=False,x=t:self.delete_tank(x)); ar.addWidget(edit); ar.addWidget(delete); self.table.setCellWidget(r,6,actions); self.table.setRowHeight(r,72)
 
     def add_tank(self):
         dlg=TankDialog(self.repo.communities(),self.status_options)
@@ -1897,6 +1915,7 @@ class SwimsWindow(QMainWindow):
             self._device_saved_at[device_id]=now; self._device_saved_state[device_id]=status
             self._device_save_errors.pop(device_id,None)
             self._last_telemetry_diagnostic=None
+            self.tanks.update_live_telemetry(payload)
             self.dashboard.refresh(include_non_telemetry=False); self.alerts.refresh()
             if self.page_stack.currentWidget() is self.tanks:
                 self.tanks.refresh()
