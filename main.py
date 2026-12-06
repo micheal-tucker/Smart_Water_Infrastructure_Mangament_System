@@ -800,6 +800,8 @@ class PostgresRepository(AssetRepository):
                 WHERE table_schema='public'""")
             available={}
             for table,column in cur.fetchall(): available.setdefault(table,set()).add(column)
+            alert_columns=available.get("alerts",set())
+            self.supports_alert_acknowledgement={"acknowledged","acknowledged_at"}.issubset(alert_columns)
             required={
                 "communities":{"community_id","community_name","household_count","location"},
                 "water_tanks":{"tank_id","community_id","tank_code","capacity_litres","current_level","installation_date","status"},
@@ -878,9 +880,10 @@ class PostgresRepository(AssetRepository):
 
     def alerts(self) -> list[Alert]:
         with self._db.cursor() as cur:
-            cur.execute("""SELECT a.alert_id,a.alert_type,w.tank_code,a.alert_date,a.alert_message,a.resolved,
-                COALESCE(a.acknowledged,FALSE)
-                FROM alerts a JOIN water_tanks w USING(tank_id) ORDER BY a.alert_date DESC""")
+            acknowledged_sql="COALESCE(a.acknowledged,FALSE)" if self.supports_alert_acknowledgement else "FALSE"
+            cur.execute(f"""SELECT a.alert_id,a.alert_type,w.tank_code,a.alert_date,a.alert_message,a.resolved,
+                {acknowledged_sql} FROM alerts a JOIN water_tanks w USING(tank_id)
+                ORDER BY a.alert_date DESC""")
             result=[]
             for alert_id,kind,tank,stamp,detail,resolved,acknowledged in cur.fetchall():
                 normalized=kind.replace("_"," ").title(); upper=kind.upper()
@@ -952,6 +955,8 @@ class PostgresRepository(AssetRepository):
         with self._db.cursor() as cur: cur.execute("UPDATE alerts SET resolved=TRUE WHERE alert_id=%s", (alert_id,))
 
     def acknowledge_alert(self, alert_id: int) -> None:
+        if not self.supports_alert_acknowledgement:
+            raise RuntimeError("Alert acknowledgement needs the optional alerts acknowledgement columns. Apply the reviewed database migration first.")
         with self._db.cursor() as cur:
             cur.execute("""UPDATE alerts SET acknowledged=TRUE,acknowledged_at=COALESCE(acknowledged_at,NOW())
                 WHERE alert_id=%s AND resolved=FALSE""", (alert_id,))
@@ -1926,6 +1931,9 @@ class AlertsPage(QWidget):
         super().__init__(); self.repo=repo; self.changed=changed; root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(16); top=QHBoxLayout(); top.addWidget(section_heading("Alerts & incidents","Review the full alert message, affected tank, and resolution status.")); top.addStretch(); root.addLayout(top)
         summary=QHBoxLayout(); self.alert_count=label("0 active alerts","sectionTitle"); summary.addWidget(self.alert_count); summary.addStretch(); root.addLayout(summary)
         filters=QHBoxLayout(); self.alert_filter=QComboBox(); self.alert_filter.addItems(["All alerts","Active","Acknowledged","Resolved","Critical","Warning","Sensor Error"]); self.alert_filter.currentIndexChanged.connect(lambda *_:self.refresh()); self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search tank, sensor or device"); self.alert_search.textChanged.connect(lambda *_:self.refresh()); filters.addWidget(self.alert_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
+        self.acknowledgement_supported=getattr(repo,"supports_alert_acknowledgement",True)
+        if not self.acknowledgement_supported:
+            notice=label("Acknowledgement is unavailable until the optional alert acknowledgement migration is applied.","muted"); notice.setWordWrap(True); root.addWidget(notice)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.Shape.NoFrame); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setStyleSheet("QScrollArea { background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }")
         self.list_host=QWidget(); self.list_host.setStyleSheet("background: transparent;"); self.list=QVBoxLayout(self.list_host); self.list.setContentsMargins(2,2,10,2); self.list.setSpacing(12); self.scroll.setWidget(self.list_host); self.scroll.viewport().setStyleSheet("background: transparent;"); root.addWidget(self.scroll,1); self.refresh()
     def refresh(self, alerts=None):
@@ -1953,7 +1961,7 @@ class AlertsPage(QWidget):
             detail=label(a.detail,"alertDetail"); detail.setWordWrap(True); detail.setMinimumWidth(280); detail.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred); message_layout.addWidget(detail); content.addWidget(message); row.addLayout(content,1)
             actions=QVBoxLayout(); actions.setSpacing(10); state="Resolved" if a.resolved else "Acknowledged" if a.acknowledged else "New"; badge=label(f"{a.severity} · {state}" if not a.resolved else state); badge.setAlignment(Qt.AlignmentFlag.AlignCenter); badge.setStyleSheet(f"color:{col};background:#18{col[1:]};border-radius:9px;padding:7px 9px;font-size:11px;font-weight:700;"); actions.addWidget(badge,0,Qt.AlignmentFlag.AlignRight)
             if not a.resolved:
-                if not a.acknowledged:
+                if not a.acknowledged and self.acknowledgement_supported:
                     acknowledge_button=make_button("Acknowledge"); acknowledge_button.clicked.connect(lambda checked=False,x=a:self.acknowledge(x)); actions.addWidget(acknowledge_button,0,Qt.AlignmentFlag.AlignRight)
                 button=make_button("Mark resolved"); button.clicked.connect(lambda checked=False,x=a:self.resolve(x)); actions.addWidget(button,0,Qt.AlignmentFlag.AlignRight)
             actions.addStretch(); row.addLayout(actions); self.list.addWidget(frame)
