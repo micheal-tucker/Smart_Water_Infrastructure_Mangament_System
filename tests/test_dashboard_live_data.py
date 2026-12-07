@@ -70,6 +70,9 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         for expected in ("CRITICAL","Critical Tank Level","GUMA-DEVICE-001","16.8 cm","0.0%","7","Active","Triggered:"):
             self.assertIn(expected,text)
+        self.assertEqual(len(page.findChildren(main.QWidget,"latestAlertTelemetry")),1)
+        self.assertIn("ESP32 RESPONSE",text)
+        self.assertNotIn("reported critical water level",text)
 
     def test_alert_detail_dialog_separates_trigger_and_latest_payloads(self):
         original={"deviceId":"GUMA-DEVICE-001","distanceCm":16.8,"levelPercentage":0.0,

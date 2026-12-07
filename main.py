@@ -1743,7 +1743,6 @@ class DashboardPage(QWidget):
                 heading.addWidget(label(f"{alert.severity.upper()}  ·  {humanize_alert_type(alert.title)}","sectionTitle"),1)
                 state="Acknowledged" if alert.acknowledged else "Active"
                 heading.addWidget(label(state,"muted")); entry.addLayout(heading)
-                entry.addWidget(label(humanize_alert_description(alert.detail),"muted"))
                 snapshot=alert.latest_payload or alert.trigger_payload
                 if snapshot:
                     device=str(snapshot.get("deviceId") or alert.device_id or "Unavailable")
@@ -1751,16 +1750,33 @@ class DashboardPage(QWidget):
                     percentage=snapshot.get("levelPercentage")
                     samples=snapshot.get("validSamples")
                     status=str(snapshot.get("status") or "Unavailable").strip().upper()
-                    measurements=(f"Device: {device}  ·  Distance: {float(distance):.1f} cm" if distance is not None else f"Device: {device}  ·  Distance: Unavailable")
-                    measurements+=f"  ·  Tank level: {float(percentage):.1f}%" if percentage is not None else "  ·  Tank level: Unavailable"
-                    measurements+=f"  ·  Samples: {samples if samples is not None else 'Unavailable'}  ·  ESP32 status: {status}"
-                    entry.addWidget(label(measurements,"muted"))
+                    response=QWidget(); response.setObjectName("latestAlertTelemetry")
+                    response_layout=QGridLayout(response); response_layout.setContentsMargins(10,8,10,8)
+                    response_layout.setHorizontalSpacing(24); response_layout.setVerticalSpacing(7)
+                    response_layout.addWidget(label("ESP32 RESPONSE","sectionTitle"),0,0,1,2)
+                    response_fields=(
+                        ("Device ID",device),
+                        ("Distance",f"{float(distance):.1f} cm" if distance is not None else "Unavailable"),
+                        ("Tank level",f"{float(percentage):.1f}%" if percentage is not None else "Unavailable"),
+                        ("Valid samples",str(samples) if samples is not None else "Unavailable"),
+                        ("ESP32 status",status),
+                    )
+                    for row,(field,value) in enumerate(response_fields,1):
+                        field_label=label(field,"muted"); field_label.setWordWrap(True)
+                        value_label=label(value,"sectionTitle"); value_label.setWordWrap(True)
+                        response_layout.addWidget(field_label,row,0)
+                        response_layout.addWidget(value_label,row,1)
+                    response_layout.setColumnStretch(1,1)
+                    response.setStyleSheet("#latestAlertTelemetry { background: rgba(120, 145, 166, 0.08); border-radius: 8px; }")
+                    entry.addWidget(response)
                 else:
                     device=f"Device: {alert.device_id}  ·  " if alert.device_id else ""
-                    entry.addWidget(label(device+"Telemetry details unavailable for this historical alert.","muted"))
+                    missing=label(device+"ESP32 response unavailable for this historical alert.","muted")
+                    missing.setWordWrap(True); entry.addWidget(missing)
                 triggered=alert.time
                 observed=alert.last_observed_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if alert.last_observed_at else "Unavailable"
-                entry.addWidget(label(f"{alert.tank}  ·  Triggered: {triggered}  ·  Last observed: {observed}","muted"))
+                event_info=label(f"{alert.tank}  ·  Triggered: {triggered}  ·  Last observed: {observed}","muted")
+                event_info.setWordWrap(True); entry.addWidget(event_info)
                 self.alert_list.addLayout(entry)
 
 
@@ -2327,9 +2343,6 @@ class AlertDetailsDialog(QDialog):
             ("Latest telemetry record",str(alert.latest_telemetry_id) if alert.latest_telemetry_id is not None else "Unavailable")):
             fields.addRow(f"{name}:",label(str(value),"muted"))
         layout.addLayout(fields)
-        description=label(humanize_alert_description(alert.detail),"muted"); description.setWordWrap(True)
-        layout.addWidget(label("DESCRIPTION","sectionTitle")); layout.addWidget(description)
-
         def add_snapshot(title,payload):
             layout.addWidget(label(title.upper(),"sectionTitle"))
             if not payload:
