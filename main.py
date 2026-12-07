@@ -32,7 +32,7 @@ from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QFileDialog, QSizePolicy, QScrollArea,
-    QProgressBar, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QProgressBar, QStackedWidget, QTableWidget, QTableWidgetItem, QPlainTextEdit, QVBoxLayout, QWidget,
     QHeaderView, QGraphicsDropShadowEffect,
 )
 from PyQt6.QtCore import QSettings
@@ -48,6 +48,48 @@ def normalize_device_status(value: str) -> str:
     if state not in aliases:
         raise ValueError(f"Unsupported ESP32 status: {state or '(empty)'}")
     return aliases[state]
+
+
+def humanize_alert_type(value: object) -> str:
+    """Make an alert identifier readable without altering device IDs or payloads."""
+    raw=str(value or "").strip()
+    if not raw: return "Unspecified Alert"
+    key=re.sub(r"[^a-z0-9]", "", raw.casefold())
+    known={
+        "waterlevelcritical":"Critical Tank Level",
+        "waterlevel low":"Low Tank Level",
+        "waterlevellow":"Low Tank Level",
+        "waterlevelfull":"Full Tank",
+        "sensorerror":"Sensor Error",
+        "devicestale":"Device Went Offline",
+        "devicewentoffline":"Device Went Offline",
+        "lowwater":"Low Water",
+        "tanklevelbelow35":"Tank Level Below 35%",
+        "sensortelemetrycritical":"Sensor Telemetry Critical",
+    }
+    if key in known: return known[key]
+    text=re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", raw)
+    text=re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    text=re.sub(r"(?<=[A-Za-z])(?=\d)", " ", text)
+    text=re.sub(r"[_-]+", " ", text)
+    text=" ".join(text.split()).title()
+    return text.replace("Esp32", "ESP32").replace("Json", "JSON").replace("Api", "API")
+
+
+def humanize_alert_description(value: object) -> str:
+    text=str(value or "").strip()
+    if not text: return "No description available."
+    if re.fullmatch(r"[A-Z0-9]+(?:-[A-Z0-9]+)*-\d+",text): return text
+    if not re.search(r"\s",text) and re.fullmatch(r"[A-Za-z0-9_%_-]+",text):
+        return humanize_alert_type(text)
+    return text
+
+
+def display_timestamp(value: object) -> str:
+    if value is None: return "Unavailable"
+    if isinstance(value,datetime):
+        return value.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    return str(value).strip() or "Unavailable"
 
 
 def tank_status_to_device_status(value: str) -> str:
@@ -501,6 +543,14 @@ class Alert:
     detail: str
     resolved: bool = False
     acknowledged: bool = False
+    alert_type: str = ""
+    device_id: Optional[str] = None
+    trigger_telemetry_id: Optional[int] = None
+    latest_telemetry_id: Optional[int] = None
+    trigger_payload: Optional[dict] = None
+    latest_payload: Optional[dict] = None
+    last_observed_at: Optional[datetime] = None
+    resolved_at: Optional[datetime] = None
 
 
 @dataclass
@@ -856,7 +906,8 @@ class PostgresRepository(AssetRepository):
                 "equipment":{"equipment_id","tank_id","equipment_name","equipment_type","installation_date","status"},
                 "maintenance":{"maintenance_id","technician_id","equipment_id","maintenance_type","maintenance_date","notes","status"},
                 "technicians":{"technician_id","first_name","last_name","phone_number","email","specialisation"},
-                "alerts":{"alert_id","tank_id","alert_type","alert_message","alert_date","resolved"},
+                "alerts":{"alert_id","tank_id","alert_type","alert_message","alert_date","resolved",
+                    "trigger_telemetry_id","latest_telemetry_id","resolved_at"},
                 "sensor_telemetry":{"sensor_id","device_id","received_at","device_timestamp","distance_cm",
                     "level_percentage","device_status","valid_samples","sequence_number","raw_payload","ingest_id"},
             }
@@ -938,15 +989,24 @@ class PostgresRepository(AssetRepository):
         with self._db.cursor() as cur:
             acknowledged_sql="COALESCE(a.acknowledged,FALSE)" if self.supports_alert_acknowledgement else "FALSE"
             cur.execute(f"""SELECT a.alert_id,a.alert_type,w.tank_code,a.alert_date,a.alert_message,a.resolved,
-                {acknowledged_sql} FROM alerts a JOIN water_tanks w USING(tank_id)
+                {acknowledged_sql},a.trigger_telemetry_id,a.latest_telemetry_id,
+                COALESCE(trigger.device_id,latest.device_id),trigger.raw_payload,latest.raw_payload,latest.received_at,a.resolved_at
+                FROM alerts a JOIN water_tanks w USING(tank_id)
+                LEFT JOIN sensor_telemetry trigger ON trigger.id=a.trigger_telemetry_id
+                LEFT JOIN sensor_telemetry latest ON latest.id=a.latest_telemetry_id
                 ORDER BY a.alert_date DESC""")
             result=[]
-            for alert_id,kind,tank,stamp,detail,resolved,acknowledged in cur.fetchall():
-                normalized=kind.replace("_"," ").title(); upper=kind.upper()
+            for (alert_id,kind,tank,stamp,detail,resolved,acknowledged,trigger_id,latest_id,
+                 device_id,trigger_payload,latest_payload,last_observed,resolved_at) in cur.fetchall():
+                upper=kind.upper()
                 known_severity={"SENSOR_ERROR":"Critical","WATER_LEVEL_CRITICAL":"Critical",
                     "WATER_LEVEL_LOW":"Warning","WATER_LEVEL_FULL":"Info","DEVICE_STALE":"Warning"}
                 severity=known_severity.get(upper,"Critical" if any(word in upper for word in ("CRITICAL","FAIL","FAULT","MAINTENANCE","OVERFLOW")) else "Warning" if any(word in upper for word in ("LOW","ANOMALY","USAGE")) else "Info")
-                result.append(Alert(alert_id,normalized,tank,severity,stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved,acknowledged))
+                result.append(Alert(alert_id,humanize_alert_type(kind),tank,severity,
+                    stamp.strftime('%Y-%m-%d %H:%M'),detail,resolved,acknowledged,
+                    alert_type=kind,device_id=device_id,trigger_telemetry_id=trigger_id,
+                    latest_telemetry_id=latest_id,trigger_payload=trigger_payload,
+                    latest_payload=latest_payload,last_observed_at=last_observed,resolved_at=resolved_at))
             return result
 
     def save_tank(self, tank: WaterTank) -> WaterTank:
@@ -1008,7 +1068,8 @@ class PostgresRepository(AssetRepository):
             cur.execute("DELETE FROM communities WHERE community_id=%s",(community_id,))
 
     def resolve_alert(self, alert_id: int) -> None:
-        with self._db.cursor() as cur: cur.execute("UPDATE alerts SET resolved=TRUE WHERE alert_id=%s", (alert_id,))
+        with self._db.cursor() as cur:
+            cur.execute("UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW()) WHERE alert_id=%s", (alert_id,))
 
     def acknowledge_alert(self, alert_id: int) -> None:
         if not self.supports_alert_acknowledgement:
@@ -1186,6 +1247,7 @@ class PostgresRepository(AssetRepository):
             raise ValueError("Invalid water-level percentage.")
         if state == "SENSOR_ERROR":
             distance = percentage = None
+        ingest_id=str(payload.get("_ingestId") or uuid.uuid4())
         owns_transaction = self._db.autocommit
         if owns_transaction: self._db.autocommit = False
         try:
@@ -1206,9 +1268,6 @@ class PostgresRepository(AssetRepository):
                 state=apply_low_water_hysteresis(state,percentage,previous)
                 new_sensor_status = "FAULT" if state == "SENSOR_ERROR" else "ACTIVE"
                 cur.execute("UPDATE sensors SET status=%s WHERE sensor_id=%s", (new_sensor_status, sensor_id))
-                cur.execute("""UPDATE alerts SET resolved=TRUE
-                    WHERE tank_id=%s AND resolved=FALSE AND alert_type='DEVICE_STALE'
-                      AND alert_message LIKE %s""",(tank_id,f"No telemetry from {device_id} since %"))
                 if state == "SENSOR_ERROR":
                     cur.execute("UPDATE water_tanks SET status='SENSOR_ERROR' WHERE tank_id=%s",(tank_id,))
                 try:
@@ -1222,9 +1281,20 @@ class PostgresRepository(AssetRepository):
                     (sensor_id,device_id,received_at,device_timestamp,distance_cm,level_percentage,
                      device_status,valid_samples,sequence_number,raw_payload,ingest_id)
                     VALUES(%s,%s,NOW(),%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON CONFLICT (ingest_id) WHERE ingest_id IS NOT NULL DO NOTHING""",
+                    ON CONFLICT (ingest_id) WHERE ingest_id IS NOT NULL DO NOTHING RETURNING id""",
                     (sensor_id,device_id,device_timestamp,distance,percentage,state,samples,sequence_number,raw_json,
-                     payload.get("_ingestId") or str(uuid.uuid4())))
+                     ingest_id))
+                inserted=cur.fetchone()
+                if inserted is None:
+                    # A prior attempt committed this event but its success
+                    # acknowledgement was lost. Do not replay its alert updates.
+                    if owns_transaction: self._db.rollback()
+                    return True
+                telemetry_id=inserted[0]
+                cur.execute("""UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW()),
+                    latest_telemetry_id=%s
+                    WHERE tank_id=%s AND resolved=FALSE AND alert_type='DEVICE_STALE'
+                      AND alert_message LIKE %s""",(telemetry_id,tank_id,f"No telemetry from {device_id} since %"))
                 if state != "SENSOR_ERROR":
                     # Preserve operator-entered tank volume: the ESP32 percentage
                     # is not a calibrated volume estimate for the tank record.
@@ -1240,7 +1310,7 @@ class PostgresRepository(AssetRepository):
                 # Retire the legacy generic 35% alerts created by older SWIMS
                 # builds. They have no device identity, so match only the exact
                 # known generated text and tank relationship; retain their rows.
-                cur.execute("""UPDATE alerts SET resolved=TRUE
+                cur.execute("""UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW())
                     WHERE tank_id=%s AND resolved=FALSE AND alert_type='LOW_WATER'
                       AND alert_message=%s""",(tank_id,"Tank level below 35%"))
 
@@ -1251,36 +1321,43 @@ class PostgresRepository(AssetRepository):
                 # concurrent packets for this device/tank.
                 device_prefix=f"Device {device_id} reported %"
                 if state == "NORMAL":
-                    cur.execute("""UPDATE alerts SET resolved=TRUE
+                    cur.execute("""UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW()),
+                        latest_telemetry_id=%s
                         WHERE tank_id=%s AND resolved=FALSE
                           AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL','WATER_LEVEL_FULL')
-                          AND alert_message LIKE %s""",(tank_id,device_prefix))
+                          AND alert_message LIKE %s""",(telemetry_id,tank_id,device_prefix))
                 else:
                     kind = "SENSOR_ERROR" if state == "SENSOR_ERROR" else f"WATER_LEVEL_{state}"
-                    cur.execute("""UPDATE alerts SET resolved=TRUE
+                    cur.execute("""UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW()),
+                        latest_telemetry_id=%s
                         WHERE tank_id=%s AND resolved=FALSE
                           AND alert_type IN ('SENSOR_ERROR','WATER_LEVEL_LOW','WATER_LEVEL_CRITICAL','WATER_LEVEL_FULL')
-                          AND alert_type<>%s AND alert_message LIKE %s""",(tank_id,kind,device_prefix))
+                          AND alert_type<>%s AND alert_message LIKE %s""",(telemetry_id,tank_id,kind,device_prefix))
                     cur.execute("""SELECT alert_id FROM alerts WHERE tank_id=%s AND alert_type=%s
                         AND resolved=FALSE AND alert_message LIKE %s ORDER BY alert_date,alert_id FOR UPDATE""",
                         (tank_id,kind,device_prefix))
                     active_ids=[row[0] for row in cur.fetchall()]
                     if len(active_ids)>1:
-                        cur.execute("UPDATE alerts SET resolved=TRUE WHERE tank_id=%s AND alert_id=ANY(%s)",
-                                    (tank_id,active_ids[1:]))
-                    condition="measurement failure" if state=="SENSOR_ERROR" else f"{state} water level"
+                        cur.execute("""UPDATE alerts SET resolved=TRUE,resolved_at=COALESCE(resolved_at,NOW()),
+                            latest_telemetry_id=%s WHERE tank_id=%s AND alert_id=ANY(%s)""",
+                                    (telemetry_id,tank_id,active_ids[1:]))
+                    condition={"SENSOR_ERROR":"measurement failure","CRITICAL":"critical water level",
+                               "LOW":"low water level","FULL":"full tank"}[state]
                     detail = (f"Device {device_id} reported {condition} for tank {tank_code}. "
                               f"Sensor ID: {sensor_id}; distance: {distance if distance is not None else 'unavailable'} cm; "
                               f"level: {percentage if percentage is not None else 'unavailable'}%; valid samples: {samples}.")
                     if active_ids:
-                        # Refresh the current observation while retaining the
-                        # incident's original alert_date and stable identity.
-                        cur.execute("UPDATE alerts SET alert_message=%s WHERE tank_id=%s AND alert_id=%s AND resolved=FALSE",
-                                    (detail,tank_id,active_ids[0]))
+                        # Refresh the latest observation while retaining the
+                        # original trigger reference and alert_date.
+                        cur.execute("""UPDATE alerts SET alert_message=%s,latest_telemetry_id=%s
+                            WHERE tank_id=%s AND alert_id=%s AND resolved=FALSE""",
+                                    (detail,telemetry_id,tank_id,active_ids[0]))
                     else:
                         cur.execute("""INSERT INTO alerts
-                            (tank_id,alert_type,alert_message,alert_date,resolved)
-                            VALUES(%s,%s,%s,NOW(),FALSE)""",(tank_id,kind,detail))
+                            (tank_id,alert_type,alert_message,alert_date,resolved,
+                             trigger_telemetry_id,latest_telemetry_id)
+                            VALUES(%s,%s,%s,NOW(),FALSE,%s,%s)""",
+                                    (tank_id,kind,detail,telemetry_id,telemetry_id))
             if owns_transaction: self._db.commit()
             return True
         except Exception:
@@ -1307,13 +1384,14 @@ class PostgresRepository(AssetRepository):
         try:
             with self._db.cursor() as cur:
                 cur.execute("""SELECT s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name,
-                    MAX(t.received_at) AS last_received
+                    MAX(t.received_at) AS last_received,
+                    (ARRAY_AGG(t.id ORDER BY t.received_at DESC,t.id DESC))[1] AS latest_telemetry_id
                     FROM sensors s JOIN water_tanks w USING(tank_id) JOIN communities c USING(community_id)
                     JOIN sensor_telemetry t ON t.sensor_id=s.sensor_id
                     GROUP BY s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name
                     HAVING MAX(t.received_at) < NOW()-(%s * INTERVAL '1 second')""",(threshold,))
                 stale=cur.fetchall()
-                for sensor_id,device_code,tank_id,tank_code,community,last_received in stale:
+                for sensor_id,device_code,tank_id,tank_code,community,last_received,last_telemetry_id in stale:
                     cur.execute("SELECT sensor_id FROM sensors WHERE sensor_id=%s FOR UPDATE",(sensor_id,))
                     cur.execute("SELECT MAX(received_at) FROM sensor_telemetry WHERE sensor_id=%s",(sensor_id,))
                     current_last=cur.fetchone()[0]
@@ -1326,8 +1404,8 @@ class PostgresRepository(AssetRepository):
                     cur.execute("UPDATE sensors SET status='STALE' WHERE sensor_id=%s",(sensor_id,))
                     cur.execute("UPDATE water_tanks SET status='DEVICE_STALE' WHERE tank_id=%s",(tank_id,))
                     detail=f"No telemetry from {device_code} since {last_received.isoformat()}; tank {tank_code}, community {community}."
-                    cur.execute("""INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved)
-                        VALUES(%s,'DEVICE_STALE',%s,NOW(),FALSE)""",(tank_id,detail))
+                    cur.execute("""INSERT INTO alerts(tank_id,alert_type,alert_message,alert_date,resolved,latest_telemetry_id)
+                        VALUES(%s,'DEVICE_STALE',%s,NOW(),FALSE,%s)""",(tank_id,detail,last_telemetry_id))
                 cur.execute("SELECT COUNT(*) FROM alerts WHERE alert_type='DEVICE_STALE' AND resolved=FALSE")
                 count=cur.fetchone()[0]
             if owns_transaction: self._db.commit()
@@ -1650,7 +1728,8 @@ class DashboardPage(QWidget):
                 "attention":str(sum(t.health!="Normal" for t in tanks))}
         for widget,key in self._metric_cards: widget.setText(values[key])
         active_alerts=[a for a in alerts if not a.resolved]
-        signature=tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.acknowledged) for a in active_alerts[:3])
+        signature=tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.acknowledged,
+            a.trigger_telemetry_id,a.latest_telemetry_id) for a in active_alerts[:3])
         if signature!=self._latest_alert_signature:
             self._latest_alert_signature=signature
             while self.alert_list.count():
@@ -1658,7 +1737,31 @@ class DashboardPage(QWidget):
                 if w: w.deleteLater()
             if not active_alerts: self.alert_list.addWidget(label("No active incidents. The network is clear.","muted"))
             for alert in active_alerts[:3]:
-                row=QHBoxLayout(); row.setSpacing(10); dot=label("●"); color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]; dot.setStyleSheet(f"color:{color};"); row.addWidget(dot,0,Qt.AlignmentFlag.AlignTop); col=QVBoxLayout(); col.setSpacing(3); col.addWidget(label(alert.title,"sectionTitle")); col.addWidget(label(f"{alert.tank}  ·  {alert.time}","muted")); row.addLayout(col,1); self.alert_list.addLayout(row)
+                color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]
+                entry=QVBoxLayout(); entry.setSpacing(4)
+                heading=QHBoxLayout(); dot=label("●"); dot.setStyleSheet(f"color:{color};"); heading.addWidget(dot)
+                heading.addWidget(label(f"{alert.severity.upper()}  ·  {humanize_alert_type(alert.title)}","sectionTitle"),1)
+                state="Acknowledged" if alert.acknowledged else "Active"
+                heading.addWidget(label(state,"muted")); entry.addLayout(heading)
+                entry.addWidget(label(humanize_alert_description(alert.detail),"muted"))
+                snapshot=alert.latest_payload or alert.trigger_payload
+                if snapshot:
+                    device=str(snapshot.get("deviceId") or alert.device_id or "Unavailable")
+                    distance=snapshot.get("distanceCm")
+                    percentage=snapshot.get("levelPercentage")
+                    samples=snapshot.get("validSamples")
+                    status=str(snapshot.get("status") or "Unavailable").strip().upper()
+                    measurements=(f"Device: {device}  ·  Distance: {float(distance):.1f} cm" if distance is not None else f"Device: {device}  ·  Distance: Unavailable")
+                    measurements+=f"  ·  Tank level: {float(percentage):.1f}%" if percentage is not None else "  ·  Tank level: Unavailable"
+                    measurements+=f"  ·  Samples: {samples if samples is not None else 'Unavailable'}  ·  ESP32 status: {status}"
+                    entry.addWidget(label(measurements,"muted"))
+                else:
+                    device=f"Device: {alert.device_id}  ·  " if alert.device_id else ""
+                    entry.addWidget(label(device+"Telemetry details unavailable for this historical alert.","muted"))
+                triggered=alert.time
+                observed=alert.last_observed_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if alert.last_observed_at else "Unavailable"
+                entry.addWidget(label(f"{alert.tank}  ·  Triggered: {triggered}  ·  Last observed: {observed}","muted"))
+                self.alert_list.addLayout(entry)
 
 
     def update_live_telemetry(self, payload):
@@ -2204,6 +2307,63 @@ class GenericPage(QWidget):
         except OSError as exc: QMessageBox.critical(self,"Export failed",str(exc))
 
 
+class AlertDetailsDialog(QDialog):
+    def __init__(self, alert: Alert, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Alert details")
+        self.resize(680,720)
+        root=QVBoxLayout(self)
+        scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content=QWidget(); layout=QVBoxLayout(content); layout.setContentsMargins(8,8,12,8); layout.setSpacing(12)
+        layout.addWidget(label("ALERT DETAILS","sectionTitle"))
+        fields=QFormLayout(); fields.setHorizontalSpacing(18); fields.setVerticalSpacing(7)
+        lifecycle="Resolved" if alert.resolved else "Acknowledged" if alert.acknowledged else "Active"
+        for name,value in (("Alert",humanize_alert_type(alert.title)),("Alert type",humanize_alert_type(alert.alert_type or alert.title)),
+            ("Severity",alert.severity),("Status",lifecycle),("Tank",alert.tank),
+            ("Device",alert.device_id or "Unavailable"),("First triggered",alert.time),
+            ("Last observed",display_timestamp(alert.last_observed_at)),
+            ("Resolved at",display_timestamp(alert.resolved_at) if alert.resolved_at else "Not resolved"),
+            ("Trigger telemetry record",str(alert.trigger_telemetry_id) if alert.trigger_telemetry_id is not None else "Unavailable for this historical alert"),
+            ("Latest telemetry record",str(alert.latest_telemetry_id) if alert.latest_telemetry_id is not None else "Unavailable")):
+            fields.addRow(f"{name}:",label(str(value),"muted"))
+        layout.addLayout(fields)
+        description=label(humanize_alert_description(alert.detail),"muted"); description.setWordWrap(True)
+        layout.addWidget(label("DESCRIPTION","sectionTitle")); layout.addWidget(description)
+
+        def add_snapshot(title,payload):
+            layout.addWidget(label(title.upper(),"sectionTitle"))
+            if not payload:
+                layout.addWidget(label("Telemetry payload unavailable for this historical record.","muted"))
+                return
+            snapshot_fields=QFormLayout(); snapshot_fields.setHorizontalSpacing(18); snapshot_fields.setVerticalSpacing(5)
+            device=payload.get("deviceId") or alert.device_id or "Unavailable"
+            distance=payload.get("distanceCm")
+            percentage=payload.get("levelPercentage")
+            samples=payload.get("validSamples")
+            state=str(payload.get("status") or "Unavailable").strip().upper()
+            for name,value in (("Device ID",device),
+                ("Distance",f"{float(distance):.1f} cm" if distance is not None else "Unavailable"),
+                ("Tank level",f"{float(percentage):.1f}%" if percentage is not None else "Unavailable"),
+                ("Valid samples",samples if samples is not None else "Unavailable"),
+                ("ESP32 status",state)):
+                snapshot_fields.addRow(f"{name}:",label(str(value),"muted"))
+            layout.addLayout(snapshot_fields)
+            toggle=QPushButton(f"Show {title.lower()} JSON")
+            payload_view=QPlainTextEdit(); payload_view.setReadOnly(True); payload_view.setMaximumHeight(170)
+            payload_view.setFont(QFont("Consolas",9))
+            payload_view.setPlainText(json.dumps(payload,ensure_ascii=False,indent=2,default=str))
+            payload_view.setVisible(False)
+            toggle.clicked.connect(lambda checked=False,view=payload_view,button=toggle:
+                                   (view.setVisible(not view.isVisible()),button.setText(
+                                       f"Hide {title.lower()} JSON" if view.isVisible() else f"Show {title.lower()} JSON")))
+            layout.addWidget(toggle); layout.addWidget(payload_view)
+
+        add_snapshot("Triggering telemetry snapshot",alert.trigger_payload)
+        add_snapshot("Latest observed telemetry snapshot",alert.latest_payload)
+        scroll.setWidget(content); root.addWidget(scroll,1)
+        close=QPushButton("Close"); close.clicked.connect(self.accept); root.addWidget(close,0,Qt.AlignmentFlag.AlignRight)
+
+
 class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
         super().__init__(); self.repo=repo; self.changed=changed
@@ -2248,30 +2408,34 @@ class AlertsPage(QWidget):
         else: rows=grouped+[(a,[a]) for a in alerts if a.resolved]
         if severity!="All severities": rows=[group for group in rows if group[0].severity==severity]
         if query: rows=[group for group in rows if query in (group[0].title+" "+group[0].tank+" "+group[0].detail).casefold()]
-        signature=(tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.resolved,a.acknowledged) for a in alerts),status,severity,query,tuple(tuple(a.alert_id for a in group[1]) for group in rows))
+        signature=(tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.resolved,a.acknowledged,
+            a.trigger_telemetry_id,a.latest_telemetry_id) for a in alerts),status,severity,query,
+            tuple(tuple(a.alert_id for a in group[1]) for group in rows))
         if signature==self._last_table_signature: return
         self._last_table_signature=signature
         self.table.clearSpans(); self.table.setRowCount(len(rows))
         for index,(incident,members) in enumerate(rows):
             color=PALETTE["red"] if incident.severity=="Critical" else PALETTE["orange"] if incident.severity=="Warning" else PALETTE["blue"]
             severity_item=QTableWidgetItem(incident.severity.upper()); severity_item.setForeground(QColor(color)); severity_item.setToolTip(incident.severity); self.table.setItem(index,0,severity_item)
-            title=incident.title+(f"  ·  {len(members)} matching records" if len(members)>1 else "")
-            short_detail=incident.detail if len(incident.detail)<=64 else incident.detail[:61]+"…"
-            incident_item=QTableWidgetItem(f"{title}  —  {short_detail}"); incident_item.setToolTip(incident.detail); self.table.setItem(index,1,incident_item)
+            title=humanize_alert_type(incident.title)+(f"  ·  {len(members)} matching records" if len(members)>1 else "")
+            incident_item=QTableWidgetItem(title); incident_item.setToolTip(humanize_alert_description(incident.detail)); self.table.setItem(index,1,incident_item)
             device=re.search(r"(?:Device\s+|\bfrom\s+)([\w.-]+)\s+(?:reported|since)",incident.detail,re.IGNORECASE)
             tank_item=QTableWidgetItem(incident.tank+(f"  ·  {device.group(1)}" if device else "")); tank_item.setToolTip(incident.detail); self.table.setItem(index,2,tank_item)
             self.table.setItem(index,3,QTableWidgetItem(incident.time))
             state="Resolved" if incident.resolved else "Acknowledged" if incident.acknowledged else "New"
             state_item=QTableWidgetItem(state); state_item.setForeground(QColor(PALETTE["muted"] if incident.resolved else PALETTE["green"] if incident.acknowledged else color)); self.table.setItem(index,4,state_item)
-            actions=QWidget(); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(4,4,4,4); actions_layout.setSpacing(6)
+            actions=QWidget(); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(4,4,4,4); actions_layout.setSpacing(4)
+            details=QPushButton("Details"); details.setFixedWidth(58); details.clicked.connect(lambda checked=False,a=incident:self.show_details(a)); actions_layout.addWidget(details)
             if not incident.resolved:
                 if not incident.acknowledged and self.acknowledgement_supported:
-                    acknowledge=QPushButton("Acknowledge"); acknowledge.clicked.connect(lambda checked=False,items=list(members):self.acknowledge_group(items)); actions_layout.addWidget(acknowledge)
-                resolve=QPushButton("Resolve"); resolve.setObjectName("primary"); resolve.clicked.connect(lambda checked=False,items=list(members):self.resolve_group(items)); actions_layout.addWidget(resolve)
-            else: actions_layout.addWidget(label("—","muted"))
+                    acknowledge=QPushButton("Acknowledge"); acknowledge.setFixedWidth(78); acknowledge.clicked.connect(lambda checked=False,items=list(members):self.acknowledge_group(items)); actions_layout.addWidget(acknowledge)
+                resolve=QPushButton("Resolve"); resolve.setFixedWidth(58); resolve.setObjectName("primary"); resolve.clicked.connect(lambda checked=False,items=list(members):self.resolve_group(items)); actions_layout.addWidget(resolve)
             self.table.setCellWidget(index,5,actions); self.table.setRowHeight(index,52)
         if not rows:
             self.table.setRowCount(1); empty=QTableWidgetItem("No incidents match these filters."); empty.setForeground(QColor(PALETTE["muted"])); self.table.setItem(0,0,empty); self.table.setSpan(0,0,1,6); self.table.setRowHeight(0,64)
+
+    def show_details(self,alert):
+        AlertDetailsDialog(alert,self).exec()
 
     @staticmethod
     def _group_active(alerts):

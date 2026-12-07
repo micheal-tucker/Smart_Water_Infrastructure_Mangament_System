@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton
 
 import main
 
@@ -43,6 +43,51 @@ class DashboardLiveDataTests(unittest.TestCase):
         page = main.DashboardPage(main.DemoRepository(), "Test operator")
 
         self.assertEqual(page.maintenance_list.count(), 2)
+
+    def test_alert_type_humanization_handles_database_styles_and_known_legacy_codes(self):
+        cases={"tank_level_below_35":"Tank Level Below 35%",
+            "tankLevelBelow35":"Tank Level Below 35%","DeviceWentOffline":"Device Went Offline",
+            "sensorTelemetryCritical":"Sensor Telemetry Critical","WATER_LEVEL_CRITICAL":"Critical Tank Level",
+            "FULL":"Full","CRITICAL":"Critical"}
+        for raw,expected in cases.items():
+            with self.subTest(raw=raw): self.assertEqual(main.humanize_alert_type(raw),expected)
+        self.assertEqual(main.humanize_alert_type(None),"Unspecified Alert")
+        self.assertEqual(main.humanize_alert_description("  tanklevelbelow35  "),"Tank Level Below 35%")
+        self.assertEqual(main.humanize_alert_description("GUMA-DEVICE-001"),"GUMA-DEVICE-001")
+
+    def test_dashboard_latest_alert_shows_persisted_telemetry_and_lifecycle(self):
+        repository=main.DemoRepository()
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":16.8,"levelPercentage":0.0,
+                 "validSamples":7,"status":"CRITICAL"}
+        repository._alerts=[main.Alert(91,"WATER_LEVEL_CRITICAL","GUMA-TANK-001","Critical",
+            "2026-12-07 09:00","Device GUMA-DEVICE-001 reported critical water level.",
+            alert_type="WATER_LEVEL_CRITICAL",device_id="GUMA-DEVICE-001",trigger_telemetry_id=12,
+            latest_telemetry_id=12,trigger_payload=payload,latest_payload=payload,
+            last_observed_at=datetime.now(timezone.utc))]
+
+        page=main.DashboardPage(repository,"Test operator")
+        text=" ".join(widget.text() for widget in page.findChildren(QLabel))
+
+        for expected in ("CRITICAL","Critical Tank Level","GUMA-DEVICE-001","16.8 cm","0.0%","7","Active","Triggered:"):
+            self.assertIn(expected,text)
+
+    def test_alert_detail_dialog_separates_trigger_and_latest_payloads(self):
+        original={"deviceId":"GUMA-DEVICE-001","distanceCm":16.8,"levelPercentage":0.0,
+                  "validSamples":7,"status":"CRITICAL"}
+        latest={**original,"distanceCm":18.2}
+        alert=main.Alert(92,"WATER_LEVEL_CRITICAL","GUMA-TANK-001","Critical","2026-12-07 09:00",
+            "Device GUMA-DEVICE-001 reported critical water level.",trigger_telemetry_id=31,
+            latest_telemetry_id=33,trigger_payload=original,latest_payload=latest,
+            last_observed_at=datetime.now(timezone.utc))
+
+        dialog=main.AlertDetailsDialog(alert)
+        editors=dialog.findChildren(QPlainTextEdit)
+        toggles=[button for button in dialog.findChildren(QPushButton) if button.text().startswith("Show")]
+        self.assertEqual(len(editors),2)
+        self.assertEqual(len(toggles),2)
+        toggles[0].click()
+        self.assertIn('"distanceCm": 16.8',editors[0].toPlainText())
+        self.assertIn('"distanceCm": 18.2',editors[1].toPlainText())
 
     def test_dashboard_shows_last_persisted_telemetry_as_stale_after_restart(self):
         repository=main.DemoRepository()

@@ -42,20 +42,28 @@ class FakeTelemetryCursor:
         elif sql.startswith("UPDATE alerts SET resolved=TRUE"):
             if "alert_id=ANY(%s)" in sql:
                 for index,alert in enumerate(self.connection.alerts,1):
-                    if alert.get("alert_id",index) in params[1]: alert["resolved"]=True
+                    if alert.get("alert_id",index) in params[2]:
+                        alert["resolved"]=True; alert["resolved_at"]="now"; alert["latest_telemetry_id"]=params[0]
                 self.connection.last_result=self.result
                 return
             for alert in self.connection.alerts:
-                if alert["tank_id"]!=params[0] or alert["resolved"]: continue
-                if "alert_message=%s" in sql:
+                if "alert_type='DEVICE_STALE'" in sql:
+                    tank_id,pattern=params[1],params[2]
+                    if alert["tank_id"]==tank_id and not alert["resolved"] and pattern.replace("%","") in alert["message"]:
+                        alert["resolved"]=True; alert["resolved_at"]="now"; alert["latest_telemetry_id"]=params[0]
+                elif "alert_message=%s" in sql:
+                    if alert["tank_id"]!=params[0] or alert["resolved"]: continue
                     if alert["kind"]=="LOW_WATER" and alert["message"]==params[1]: alert["resolved"]=True
                 elif "DEVICE_STALE" in sql and alert["kind"]=="DEVICE_STALE":
+                    if alert["tank_id"]!=params[0] or alert["resolved"]: continue
                     if params[1].replace("%","") in alert["message"]: alert["resolved"]=True
                 elif "IN ('SENSOR_ERROR'" in sql:
                     pattern=params[-1].replace("%","")
+                    if alert["tank_id"]!=params[1]: continue
                     if pattern in alert["message"] and alert["kind"] in {"SENSOR_ERROR","WATER_LEVEL_LOW","WATER_LEVEL_CRITICAL","WATER_LEVEL_FULL"}:
-                        excluded=params[1] if "alert_type<>%s" in sql else None
-                        if alert["kind"]!=excluded: alert["resolved"]=True
+                        excluded=params[2] if "alert_type<>%s" in sql else None
+                        if alert["kind"]!=excluded:
+                            alert["resolved"]=True; alert["resolved_at"]="now"; alert["latest_telemetry_id"]=params[0]
         elif sql.startswith("SELECT alert_id FROM alerts WHERE tank_id="):
             prefix=params[2].replace("%","")
             self.rows=[(a.get("alert_id",index),) for index,a in enumerate(self.connection.alerts,1)
@@ -65,15 +73,24 @@ class FakeTelemetryCursor:
             expected_kind="DEVICE_STALE" if "DEVICE_STALE" in sql else params[1]
             self.result=(1,) if any(a["tank_id"]==params[0] and a["kind"]==expected_kind and not a["resolved"] and a["message"].startswith(message_pattern) for a in self.connection.alerts) else None
         elif sql.startswith("INSERT INTO sensor_telemetry"):
-            self.connection.telemetry.append(params)
+            if any(row[-1]==params[-1] for row in self.connection.telemetry): self.result=None
+            else:
+                self.connection.telemetry.append(params); self.result=(len(self.connection.telemetry),)
+        elif sql.startswith("UPDATE alerts SET alert_message=%s,latest_telemetry_id=%s"):
+            for alert in self.connection.alerts:
+                if alert["tank_id"]==params[2] and alert.get("alert_id")==params[3] and not alert["resolved"]:
+                    alert["message"]=params[0]; alert["latest_telemetry_id"]=params[1]
         elif sql.startswith("INSERT INTO alerts"):
             if self.connection.fail_on_alert_insert:
                 raise RuntimeError("simulated alert insert failure")
             if "DEVICE_STALE" in sql:
                 tank_id,kind,message=params[0],"DEVICE_STALE",params[1]
+                trigger_id,latest_id=None,params[2]
             else:
-                tank_id,kind,message=params
-            self.connection.alerts.append({"tank_id":tank_id,"kind":kind,"message":message,"resolved":False,"alert_id":len(self.connection.alerts)+1})
+                tank_id,kind,message,trigger_id,latest_id=params
+            self.connection.alerts.append({"tank_id":tank_id,"kind":kind,"message":message,"resolved":False,
+                "alert_id":len(self.connection.alerts)+1,"trigger_telemetry_id":trigger_id,
+                "latest_telemetry_id":latest_id,"resolved_at":None})
         self.connection.last_result=self.result
 
     def fetchone(self): return self.result
@@ -298,7 +315,7 @@ class TelemetryTests(unittest.TestCase):
 
     def test_postgres_stale_alert_uses_tank_id_and_deduplicates(self):
         connection=FakeTelemetryConnection()
-        connection.stale_rows=[(14,"GUMA-DEVICE-001",16,"GUMA-TANK-001","GUMA COMMUNITY",connection.last_received)]
+        connection.stale_rows=[(14,"GUMA-DEVICE-001",16,"GUMA-TANK-001","GUMA COMMUNITY",connection.last_received,91)]
         repository=self.postgres_repository(connection)
 
         self.assertEqual(repository.mark_stale_devices(60),1)
@@ -397,13 +414,19 @@ class TelemetryTests(unittest.TestCase):
         normal={**full,"status":"NORMAL","distanceCm":3.6,"levelPercentage":90.3}
 
         repository.ingest_telemetry(full)
-        repository.ingest_telemetry(full)
+        repeated={**full,"distanceCm":2.1}
+        repository.ingest_telemetry(repeated)
         active=[alert for alert in connection.alerts if not alert["resolved"]]
         self.assertEqual(len(active),1)
         self.assertEqual(active[0]["kind"],"WATER_LEVEL_FULL")
+        self.assertEqual(active[0]["trigger_telemetry_id"],1)
+        self.assertEqual(active[0]["latest_telemetry_id"],2)
         self.assertEqual(connection.tank_status,"FULL")
         repository.ingest_telemetry(normal)
         self.assertTrue(connection.alerts[0]["resolved"])
+        self.assertEqual(connection.alerts[0]["trigger_telemetry_id"],1)
+        self.assertEqual(connection.alerts[0]["latest_telemetry_id"],3)
+        self.assertIsNotNone(connection.alerts[0]["resolved_at"])
 
     def test_persistence_diagnostics_classify_registration_and_schema_errors(self):
         registration=main.telemetry_error_diagnostic(ValueError("Sensor GUMA-DEVICE-001 is not registered in SWIMS."))
