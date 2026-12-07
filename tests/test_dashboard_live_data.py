@@ -39,10 +39,11 @@ class DashboardLiveDataTests(unittest.TestCase):
         self.assertEqual(chart.values[9], 8.5)
         self.assertEqual(chart.values[8], 0.0)
 
-    def test_dashboard_maintenance_rows_come_from_repository_records(self):
+    def test_dashboard_uses_full_width_for_latest_alerts_without_maintenance_card(self):
         page = main.DashboardPage(main.DemoRepository(), "Test operator")
 
-        self.assertEqual(page.maintenance_list.count(), 2)
+        self.assertNotIn("Maintenance tasks",[widget.text() for widget in page.findChildren(QLabel)])
+        self.assertIsNotNone(page.findChild(main.QScrollArea,"latestAlertScroll"))
 
     def test_alert_type_humanization_handles_database_styles_and_known_legacy_codes(self):
         cases={"tank_level_below_35":"Tank Level Below 35%",
@@ -218,6 +219,19 @@ class DashboardLiveDataTests(unittest.TestCase):
         for first,second in zip(entries,entries[1:]):
             self.assertFalse(first.geometry().intersects(second.geometry()))
         page.close()
+
+    def test_dashboard_and_alert_tab_order_incidents_newest_first(self):
+        repository=main.DemoRepository()
+        old=main.Alert(201,"DEVICE_STALE","TANK-1","Warning","2026-12-06 09:00","Device A reported offline")
+        new=main.Alert(202,"WATER_LEVEL_CRITICAL","TANK-2","Critical","2026-12-07 09:00","Device B reported critical")
+        repository._alerts=[old,new]
+
+        dashboard=main.DashboardPage(repository,"Test operator")
+        entries=dashboard.findChildren(main.QWidget,"latestAlertEntry")
+        self.assertEqual([entry.property("alertId") for entry in entries],[202,201])
+        alerts=main.AlertsPage(repository)
+        self.assertEqual(alerts._row_alerts[0].alert_id,202)
+        self.assertEqual(alerts._row_alerts[1].alert_id,201)
 
     def test_category_pages_show_live_record_summaries_and_status_filter(self):
         repository=main.DemoRepository()

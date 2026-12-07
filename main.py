@@ -92,6 +92,32 @@ def display_timestamp(value: object) -> str:
     return str(value).strip() or "Unavailable"
 
 
+def alert_sort_key(alert: "Alert") -> tuple[float, int]:
+    """Sort newest persisted event first, with IDs as a stable fallback."""
+    raw=str(alert.time or "").strip()
+    parsed=None
+    try:
+        parsed=datetime.fromisoformat(raw)
+    except ValueError:
+        for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                parsed=datetime.strptime(raw,pattern)
+                break
+            except ValueError:
+                pass
+    if parsed is None:
+        relative=re.fullmatch(r"(\d+)\s+(min|minute|hour|day)s?\s+ago",raw,re.IGNORECASE)
+        if relative:
+            amount=int(relative.group(1)); unit=relative.group(2).casefold()
+            delta=timedelta(minutes=amount) if unit in {"min","minute"} else timedelta(hours=amount) if unit=="hour" else timedelta(days=amount)
+            parsed=datetime.now()-delta
+    try:
+        timestamp=parsed.timestamp() if parsed is not None else float("-inf")
+    except (OverflowError,OSError,ValueError):
+        timestamp=float("-inf")
+    return timestamp,int(alert.alert_id)
+
+
 def tank_status_to_device_status(value: str) -> str:
     state = str(value or "").strip().upper()
     if state == "FULL": return "FULL"
@@ -1694,8 +1720,7 @@ class DashboardPage(QWidget):
         self.alert_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         alert_content=QWidget(); self.alert_list=QVBoxLayout(alert_content); self.alert_list.setContentsMargins(2,4,8,4); self.alert_list.setSpacing(12)
         self.alert_scroll.setWidget(alert_content); al.addWidget(self.alert_scroll,1); bottom.addWidget(alert_card,3)
-        maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity")); self.maintenance_list=QVBoxLayout(); ml.addLayout(self.maintenance_list)
-        bottom.addWidget(maintenance,2); root.addLayout(bottom,1); self.refresh()
+        root.addLayout(bottom,1); self.refresh()
 
     def refresh(self, include_non_telemetry=True, data=None):
         data=data or {}
@@ -1704,18 +1729,6 @@ class DashboardPage(QWidget):
         communities=data["communities"] if "communities" in data else self.repo.communities()
         if include_non_telemetry:
             self.usage_chart.set_hourly_values(self.repo.hourly_usage_today())
-            while self.maintenance_list.count():
-                item=self.maintenance_list.takeAt(0); widget=item.widget()
-                if widget: widget.deleteLater()
-            maintenance_records=self.repo.records("maintenance")[:2]
-            if not maintenance_records:
-                self.maintenance_list.addWidget(label("No maintenance records","muted"))
-            for _, fields in maintenance_records:
-                kind,equipment,_,status,stamp,*_=fields
-                row=QHBoxLayout(); icon=label("⚙"); icon.setStyleSheet("font-size:19px;color:#1687D9;"); row.addWidget(icon)
-                details=QVBoxLayout(); details.addWidget(label(f"{kind} · {equipment}")); details.addWidget(label(stamp,"muted")); row.addLayout(details,1)
-                state=label(status); state.setStyleSheet("color:#14835F;background:#E5F6EF;padding:5px 8px;border-radius:8px;font-size:10px;")
-                row.addWidget(state); self.maintenance_list.addLayout(row)
         self.level_chart.set_tanks(tanks)
         counts=[sum(t.health==status for t in tanks) for status in ("Normal","Warning","Critical")]
         for target,color,count in zip(self.level_legend,("Healthy","Needs attention","Critical"),counts): target.setText(f"{color} · {count}")
@@ -1731,7 +1744,7 @@ class DashboardPage(QWidget):
                 "online":str(online),"alerts":str(len(AlertsPage._group_active([a for a in alerts if not a.resolved]))),
                 "attention":str(sum(t.health!="Normal" for t in tanks))}
         for widget,key in self._metric_cards: widget.setText(values[key])
-        active_alerts=[a for a in alerts if not a.resolved]
+        active_alerts=sorted((a for a in alerts if not a.resolved),key=alert_sort_key,reverse=True)
         signature=tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.acknowledged,
             a.trigger_telemetry_id,a.latest_telemetry_id) for a in active_alerts[:3])
         if signature!=self._latest_alert_signature:
@@ -1781,7 +1794,7 @@ class DashboardPage(QWidget):
                 observed=alert.last_observed_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if alert.last_observed_at else "Unavailable"
                 event_info=label(f"{alert.tank}  ·  Triggered: {triggered}  ·  Last observed: {observed}","muted")
                 event_info.setWordWrap(True); entry.addWidget(event_info)
-                entry_widget=QWidget(); entry_widget.setLayout(entry); entry_widget.setObjectName("latestAlertEntry")
+                entry_widget=QWidget(); entry_widget.setLayout(entry); entry_widget.setObjectName("latestAlertEntry"); entry_widget.setProperty("alertId",alert.alert_id)
                 self.alert_list.addWidget(entry_widget)
             if active_alerts: self.alert_list.addStretch(1)
 
@@ -2415,9 +2428,10 @@ class AlertsPage(QWidget):
         self.summary_values["history"].setText(str(len(alerts)))
         status=self.status_filter.currentText(); query=self.alert_search.text().strip().casefold()
         if status=="Active incidents": rows=grouped
-        elif status=="Resolved history": rows=[(a,[a]) for a in alerts if a.resolved]
+        elif status=="Resolved history": rows=[(a,[a]) for a in sorted((a for a in alerts if a.resolved),key=alert_sort_key,reverse=True)]
         elif status=="Sensor errors": rows=[group for group in grouped if "SENSOR ERROR" in group[0].title.upper() or "SENSOR_ERROR" in group[0].detail.upper()]
         else: rows=grouped+[(a,[a]) for a in alerts if a.resolved]
+        rows.sort(key=lambda group:alert_sort_key(group[0]),reverse=True)
         if query: rows=[group for group in rows if query in (group[0].title+" "+group[0].tank+" "+group[0].detail).casefold()]
         signature=(tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.resolved,a.acknowledged,
             a.trigger_telemetry_id,a.latest_telemetry_id) for a in alerts),status,query,
@@ -2472,7 +2486,11 @@ class AlertsPage(QWidget):
             elif "critical water" in title or title in {"critical","water level critical"}: title="critical water"
             fingerprint=(title,alert.tank.casefold(),"tank-level" if title in {"low water","critical water"} else device.group(1).casefold() if device else alert.detail.strip().casefold())
             groups.setdefault(fingerprint,[]).append(alert)
-        return [(members[0],members) for members in groups.values()]
+        ordered=[]
+        for members in groups.values():
+            members.sort(key=alert_sort_key,reverse=True)
+            ordered.append((members[0],members))
+        return sorted(ordered,key=lambda group:alert_sort_key(group[0]),reverse=True)
 
     def resolve(self,alert):
         try:
