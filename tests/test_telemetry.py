@@ -18,7 +18,10 @@ class FakeTelemetryCursor:
 
     def execute(self,sql,params=None):
         self.connection.calls.append((sql,params))
-        if "SELECT s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name" in sql:
+        if sql.startswith("SELECT device_timestamp,sequence_number FROM sensor_telemetry"):
+            prior=self.connection.telemetry[-1] if self.connection.telemetry else None
+            self.result=(prior[2],prior[7]) if prior else None
+        elif "SELECT s.sensor_id,s.sensor_code,w.tank_id,w.tank_code,c.community_name" in sql:
             self.rows=self.connection.stale_rows
             self.result=None
         elif "SELECT MAX(received_at) FROM sensor_telemetry" in sql:
@@ -236,6 +239,21 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(connection.commits,1)
         self.assertEqual([a["kind"] for a in connection.alerts], ["SENSOR_ERROR"])
 
+    def test_delayed_device_timestamp_is_persisted_without_replacing_current_status(self):
+        connection=FakeTelemetryConnection()
+        connection.tank_status="CRITICAL"
+        connection.telemetry.append((14,"GUMA-DEVICE-001",datetime(2026,12,7,12,tzinfo=timezone.utc),
+            8.0,10.0,"CRITICAL",7,22,None,None))
+        repository=self.postgres_repository(connection)
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":42.0,"levelPercentage":70.0,
+            "validSamples":7,"status":"NORMAL","deviceTimestamp":"2026-12-07T11:00:00Z","sequenceNumber":21}
+
+        self.assertTrue(repository.ingest_telemetry({**payload,"_rawPayload":payload}))
+
+        self.assertEqual(connection.tank_status,"CRITICAL")
+        self.assertEqual(len(connection.telemetry),2)
+        self.assertFalse(any(sql.startswith("UPDATE water_tanks SET status=%s") for sql,_ in connection.calls))
+
     def test_postgres_status_transitions_create_and_resolve_deduplicated_alerts(self):
         connection=FakeTelemetryConnection()
         repository=self.postgres_repository(connection)
@@ -369,6 +387,22 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(parsed["deviceId"], "SEN-UL-001")
         self.assertEqual(parsed["status"], "FULL")
         self.assertEqual(parsed["distanceCm"], 42.5)
+
+    def test_normal_device_response_below_existing_low_threshold_is_classified_as_low(self):
+        payload={"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":8.0,
+            "levelPercentage":15.9,"validSamples":7}
+
+        parsed=main.parse_telemetry_line(json.dumps(payload))
+        repository=main.DemoRepository()
+        repository.ingest_telemetry(parsed)
+
+        self.assertEqual(parsed["status"],"LOW")
+        self.assertEqual(parsed["_rawPayload"]["status"],"NORMAL")
+        self.assertEqual(next(t for t in repository.tanks() if t.name=="TNK-001").status,"Warning")
+        self.assertTrue(any(not a.resolved and a.title=="ESP32 water level low" for a in repository.alerts()))
+        low_events,count=repository.telemetry_events(10,status="LOW")
+        self.assertEqual(count,1)
+        self.assertEqual(low_events[0]["reported_status"],"NORMAL")
 
     def test_parser_rejects_missing_identity_and_invalid_measurements(self):
         invalid_payloads = [

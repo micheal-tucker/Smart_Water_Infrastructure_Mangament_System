@@ -15,6 +15,12 @@ class DashboardLiveDataTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_current_telemetry_status_overrides_old_stored_volume_classification(self):
+        tank=main.WaterTank(9,"TNK-9","Brookside",1000,100,0,"Open","ACTIVE",
+            telemetry_status="NORMAL",telemetry_level_percentage=72.0)
+
+        self.assertEqual(tank.health,"Normal")
+
     def test_demo_usage_groups_only_today_usage_transactions(self):
         repository = main.DemoRepository()
         today = date.today().isoformat()
@@ -28,16 +34,15 @@ class DashboardLiveDataTests(unittest.TestCase):
 
         self.assertEqual(repository.hourly_usage_today(), [(7, 16.0)])
 
-    def test_usage_chart_starts_empty_and_accepts_recorded_values(self):
-        chart = main.UsageChart()
+    def test_water_level_chart_starts_empty_and_uses_telemetry_percentages(self):
+        chart = main.WaterLevelChart()
 
-        self.assertFalse(chart.has_data)
-        chart.set_hourly_values([(6, 12.0), (9, 8.5)])
+        self.assertEqual(chart.rows, [])
+        chart.set_records([{"timestamp":datetime.now(timezone.utc),"tank":"TNK-1",
+                            "device":"ESP-1","distance":12.0,"percentage":62.5,"status":"NORMAL"}])
 
-        self.assertTrue(chart.has_data)
-        self.assertEqual(chart.values[6], 12.0)
-        self.assertEqual(chart.values[9], 8.5)
-        self.assertEqual(chart.values[8], 0.0)
+        self.assertEqual(len(chart.rows), 1)
+        self.assertEqual(chart.rows[0]["percentage"], 62.5)
 
     def test_dashboard_uses_full_width_for_latest_alerts_without_maintenance_card(self):
         page = main.DashboardPage(main.DemoRepository(), "Test operator")
@@ -153,7 +158,8 @@ class DashboardLiveDataTests(unittest.TestCase):
         repository._alerts = []
         page = main.DashboardPage(repository, "Test operator")
 
-        self.assertEqual(page.alert_list.count(), 1)
+        self.assertTrue(any(widget.text()=="No active incidents. The network is clear."
+                            for widget in page.findChildren(QLabel)))
         self.assertEqual(main.active_alert_count(repository.alerts()), 0)
         self.assertEqual(main.active_alert_count([
             main.Alert(1, "Open", "TNK-001", "Warning", "now", "detail"),
@@ -174,6 +180,28 @@ class DashboardLiveDataTests(unittest.TestCase):
         self.assertEqual(page.table.rowCount(),1)
         self.assertTrue(page.table.item(0,0).text().startswith("Sensor Error"))
 
+    def test_all_events_shows_normal_telemetry_as_status_history(self):
+        repository=main.DemoRepository()
+        repository.ingest_telemetry({"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":12.5,
+            "levelPercentage":65.0,"validSamples":7})
+        page=main.AlertsPage(repository)
+
+        page.status_filter.setCurrentText("All Events")
+
+        self.assertIn("Normal water level",page.table.item(0,0).text())
+        self.assertIn("65.0%",page.table.item(0,1).text())
+        self.assertIn("SEN-UL-001",page.table.item(0,1).text())
+
+    def test_latest_status_explains_device_and_swims_classification_when_they_disagree(self):
+        repository=main.DemoRepository()
+        payload=main.parse_telemetry_line('{"deviceId":"SEN-UL-001","status":"NORMAL","distanceCm":8.0,"levelPercentage":15.9,"validSamples":7}')
+        repository.ingest_telemetry(payload)
+        dashboard=main.DashboardPage(repository,"Test operator")
+
+        status_text=" ".join(widget.text() for widget in dashboard.findChildren(QLabel))
+
+        self.assertIn("ESP32 NORMAL · SWIMS LOW",status_text)
+
     def test_alert_page_groups_duplicate_active_tank_incidents_but_resolves_all_records(self):
         repository=main.DemoRepository()
         first=main.Alert(40,"Low Water","TNK-001","Warning","09:00","Tank level below 35%")
@@ -181,6 +209,7 @@ class DashboardLiveDataTests(unittest.TestCase):
         repository._alerts=[first,second]
 
         page=main.AlertsPage(repository)
+        page.status_filter.setCurrentText("Active incidents")
 
         self.assertEqual(page.table.rowCount(),1)
         self.assertIn("2 matching records",page.table.item(0,0).text())
@@ -197,6 +226,7 @@ class DashboardLiveDataTests(unittest.TestCase):
         repository._alerts=[alert]
 
         page=main.AlertsPage(repository)
+        page.status_filter.setCurrentText("Active incidents")
         response=page.table.item(0,1).text()
         self.assertIn("GUMA-DEVICE-001",response)
         self.assertIn("16.8 cm",response)
@@ -230,6 +260,7 @@ class DashboardLiveDataTests(unittest.TestCase):
         entries=dashboard.findChildren(main.QWidget,"latestAlertEntry")
         self.assertEqual([entry.property("alertId") for entry in entries],[202,201])
         alerts=main.AlertsPage(repository)
+        alerts.status_filter.setCurrentText("Active incidents")
         self.assertEqual(alerts._row_alerts[0].alert_id,202)
         self.assertEqual(alerts._row_alerts[1].alert_id,201)
 
