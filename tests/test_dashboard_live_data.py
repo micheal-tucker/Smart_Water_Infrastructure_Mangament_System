@@ -171,7 +171,7 @@ class DashboardLiveDataTests(unittest.TestCase):
         self.assertEqual(page.summary_values["active"].text(),"1")
         page.status_filter.setCurrentText("Sensor errors")
         self.assertEqual(page.table.rowCount(),1)
-        self.assertTrue(page.table.item(0,1).text().startswith("Sensor Error"))
+        self.assertTrue(page.table.item(0,0).text().startswith("Sensor Error"))
 
     def test_alert_page_groups_duplicate_active_tank_incidents_but_resolves_all_records(self):
         repository=main.DemoRepository()
@@ -182,9 +182,42 @@ class DashboardLiveDataTests(unittest.TestCase):
         page=main.AlertsPage(repository)
 
         self.assertEqual(page.table.rowCount(),1)
-        self.assertIn("2 matching records",page.table.item(0,1).text())
+        self.assertIn("2 matching records",page.table.item(0,0).text())
         page.resolve_group([first,second])
         self.assertTrue(first.resolved and second.resolved)
+
+    def test_alert_tab_shows_persisted_response_and_only_resolve_action(self):
+        repository=main.DemoRepository()
+        payload={"deviceId":"GUMA-DEVICE-001","distanceCm":16.8,"levelPercentage":0.0,
+                 "validSamples":7,"status":"CRITICAL"}
+        alert=main.Alert(77,"WATER_LEVEL_CRITICAL","GUMA-TANK-001","Critical","09:00",
+            "generated warning prose",alert_type="WATER_LEVEL_CRITICAL",device_id="GUMA-DEVICE-001",
+            trigger_telemetry_id=12,latest_telemetry_id=12,trigger_payload=payload,latest_payload=payload)
+        repository._alerts=[alert]
+
+        page=main.AlertsPage(repository)
+        response=page.table.item(0,1).text()
+        self.assertIn("GUMA-DEVICE-001",response)
+        self.assertIn("16.8 cm",response)
+        self.assertIn("0.0%",response)
+        self.assertIn("7",response)
+        self.assertIn("CRITICAL",response)
+        self.assertEqual(page.table.columnCount(),5)
+        self.assertEqual([button.text() for button in page.table.cellWidget(0,4).findChildren(QPushButton)], ["Resolve"])
+        self.assertNotIn("WARNING",[page.table.horizontalHeaderItem(i).text() for i in range(page.table.columnCount())])
+
+    def test_dashboard_latest_alerts_are_contained_in_scroll_area(self):
+        repository=main.DemoRepository()
+        page=main.DashboardPage(repository,"Test operator")
+        page.resize(1200,900); page.show(); self.app.processEvents()
+
+        scroll=page.findChild(main.QScrollArea,"latestAlertScroll")
+        self.assertIsNotNone(scroll)
+        entries=page.findChildren(main.QWidget,"latestAlertEntry")
+        self.assertGreater(len(entries),0)
+        for first,second in zip(entries,entries[1:]):
+            self.assertFalse(first.geometry().intersects(second.geometry()))
+        page.close()
 
     def test_category_pages_show_live_record_summaries_and_status_filter(self):
         repository=main.DemoRepository()

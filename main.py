@@ -1689,7 +1689,11 @@ class DashboardPage(QWidget):
         uh=QHBoxLayout(); uh.addWidget(section_heading("Water usage today", "Recorded usage transactions · litres / hour")); ul.addLayout(uh); self.usage_chart=UsageChart(); ul.addWidget(self.usage_chart); middle.addWidget(usage,3)
         root.addLayout(middle,1)
         bottom=QHBoxLayout(); bottom.setSpacing(14)
-        alert_card=card(); al=QVBoxLayout(alert_card); al.setContentsMargins(18,16,18,16); ah=QHBoxLayout(); ah.addWidget(section_heading("Latest alerts","Needs your attention")); ah.addStretch(); self.view_all_button=make_button("View all →"); ah.addWidget(self.view_all_button); al.addLayout(ah); self.alert_list=QVBoxLayout(); al.addLayout(self.alert_list); bottom.addWidget(alert_card,3)
+        alert_card=card(); al=QVBoxLayout(alert_card); al.setContentsMargins(18,16,18,16); ah=QHBoxLayout(); ah.addWidget(section_heading("Latest alerts","ESP32 responses for current incidents")); ah.addStretch(); self.view_all_button=make_button("View all →"); ah.addWidget(self.view_all_button); al.addLayout(ah)
+        self.alert_scroll=QScrollArea(); self.alert_scroll.setObjectName("latestAlertScroll"); self.alert_scroll.setWidgetResizable(True); self.alert_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.alert_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        alert_content=QWidget(); self.alert_list=QVBoxLayout(alert_content); self.alert_list.setContentsMargins(2,4,8,4); self.alert_list.setSpacing(12)
+        self.alert_scroll.setWidget(alert_content); al.addWidget(self.alert_scroll,1); bottom.addWidget(alert_card,3)
         maintenance=card(); ml=QVBoxLayout(maintenance); ml.setContentsMargins(18,16,18,16); ml.addWidget(section_heading("Maintenance tasks","Field team activity")); self.maintenance_list=QVBoxLayout(); ml.addLayout(self.maintenance_list)
         bottom.addWidget(maintenance,2); root.addLayout(bottom,1); self.refresh()
 
@@ -1740,7 +1744,7 @@ class DashboardPage(QWidget):
                 color=PALETTE["red"] if alert.severity=="Critical" else PALETTE["orange"] if alert.severity=="Warning" else PALETTE["blue"]
                 entry=QVBoxLayout(); entry.setSpacing(4)
                 heading=QHBoxLayout(); dot=label("●"); dot.setStyleSheet(f"color:{color};"); heading.addWidget(dot)
-                heading.addWidget(label(f"{alert.severity.upper()}  ·  {humanize_alert_type(alert.title)}","sectionTitle"),1)
+                heading.addWidget(label(humanize_alert_type(alert.title),"sectionTitle"),1)
                 state="Acknowledged" if alert.acknowledged else "Active"
                 heading.addWidget(label(state,"muted")); entry.addLayout(heading)
                 snapshot=alert.latest_payload or alert.trigger_payload
@@ -1777,7 +1781,9 @@ class DashboardPage(QWidget):
                 observed=alert.last_observed_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if alert.last_observed_at else "Unavailable"
                 event_info=label(f"{alert.tank}  ·  Triggered: {triggered}  ·  Last observed: {observed}","muted")
                 event_info.setWordWrap(True); entry.addWidget(event_info)
-                self.alert_list.addLayout(entry)
+                entry_widget=QWidget(); entry_widget.setLayout(entry); entry_widget.setObjectName("latestAlertEntry")
+                self.alert_list.addWidget(entry_widget)
+            if active_alerts: self.alert_list.addStretch(1)
 
 
     def update_live_telemetry(self, payload):
@@ -2381,71 +2387,77 @@ class AlertsPage(QWidget):
     def __init__(self, repo: AssetRepository, changed=None):
         super().__init__(); self.repo=repo; self.changed=changed
         root=QVBoxLayout(self); root.setContentsMargins(0,0,0,0); root.setSpacing(14)
-        root.addWidget(section_heading("Alerts & incidents","One operational view for new, acknowledged and resolved incidents."))
+        root.addWidget(section_heading("Alerts & incidents","ESP32 readings linked to active and historical incidents."))
         summary=QHBoxLayout(); summary.setSpacing(10); self.summary_values={}
-        for key,title,color in (("active","Active incidents",PALETTE["blue"]),("critical","Critical",PALETTE["red"]),("warning","Warnings",PALETTE["orange"]),("info","Informational",PALETTE["aqua"]),("history","Total records",PALETTE["muted"])):
+        for key,title,color in (("active","Active incidents",PALETTE["blue"]),("history","Total records",PALETTE["muted"])):
             frame=card(); frame.setMinimumHeight(82); box=QVBoxLayout(frame); box.setContentsMargins(14,10,14,10)
             box.addWidget(label(title,"muted")); value=label("—","summaryValue"); value.setProperty("tone",key); box.addWidget(value); summary.addWidget(frame); self.summary_values[key]=value
         root.addLayout(summary)
         filters=QHBoxLayout(); filters.setSpacing(10)
-        self.status_filter=QComboBox(); self.status_filter.addItems(["Active incidents","Acknowledged","Resolved history","All incidents","Sensor errors"])
+        self.status_filter=QComboBox(); self.status_filter.addItems(["Active incidents","Resolved history","All incidents","Sensor errors"])
         self.status_filter.currentIndexChanged.connect(lambda *_:self.refresh())
-        self.severity_filter=QComboBox(); self.severity_filter.addItems(["All severities","Critical","Warning","Info"]); self.severity_filter.currentIndexChanged.connect(lambda *_:self.refresh())
         self.alert_search=QLineEdit(); self.alert_search.setPlaceholderText("Search incident, tank or device…"); self.alert_search.setClearButtonEnabled(True); self.alert_search.textChanged.connect(lambda *_:self.refresh())
-        filters.addWidget(self.status_filter); filters.addWidget(self.severity_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
-        self.acknowledgement_supported=getattr(repo,"supports_alert_acknowledgement",True)
-        if not self.acknowledgement_supported:
-            notice=label("Acknowledgement is unavailable until migrations/002_telemetry_idempotency_and_ack.sql is applied to this database.","muted"); notice.setWordWrap(True); root.addWidget(notice)
-        self.table=QTableWidget(0,6); self.table.setObjectName("incidentTable")
-        self.table.setHorizontalHeaderLabels(["SEVERITY","INCIDENT","TANK / DEVICE","FIRST OCCURRED","STATE","ACTIONS"])
+        filters.addWidget(self.status_filter); filters.addWidget(self.alert_search,1); root.addLayout(filters)
+        self.table=QTableWidget(0,5); self.table.setObjectName("incidentTable")
+        self.table.setHorizontalHeaderLabels(["INCIDENT","ESP32 RESPONSE","FIRST OCCURRED","STATE","ACTION"])
         self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True)
-        self.table.setWordWrap(False); self.table.setTextElideMode(Qt.TextElideMode.ElideRight); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setWordWrap(True); self.table.setTextElideMode(Qt.TextElideMode.ElideRight); self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows); self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         header=self.table.horizontalHeader(); header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch); header.setSectionResizeMode(5,QHeaderView.ResizeMode.Fixed); header.resizeSection(5,218)
-        self.table.setColumnWidth(0,112); self.table.setColumnWidth(2,210); self.table.setColumnWidth(3,150); self.table.setColumnWidth(4,135)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch); header.setSectionResizeMode(4,QHeaderView.ResizeMode.Fixed); header.resizeSection(4,104)
+        header.setSectionResizeMode(2,QHeaderView.ResizeMode.ResizeToContents)
+        self.table.cellDoubleClicked.connect(self._open_details_for_row); self._row_alerts={}
         root.addWidget(self.table,1); self._last_table_signature=None; self.refresh()
     def refresh(self, alerts=None):
         alerts=self.repo.alerts() if alerts is None else alerts
         active=[a for a in alerts if not a.resolved]
         grouped=self._group_active(active)
         self.summary_values["active"].setText(str(len(grouped)))
-        self.summary_values["critical"].setText(str(sum(group[0].severity=="Critical" for group in grouped)))
-        self.summary_values["warning"].setText(str(sum(group[0].severity=="Warning" for group in grouped)))
-        self.summary_values["info"].setText(str(sum(group[0].severity=="Info" for group in grouped)))
         self.summary_values["history"].setText(str(len(alerts)))
-        status=self.status_filter.currentText(); severity=self.severity_filter.currentText(); query=self.alert_search.text().strip().casefold()
+        status=self.status_filter.currentText(); query=self.alert_search.text().strip().casefold()
         if status=="Active incidents": rows=grouped
-        elif status=="Acknowledged": rows=[group for group in grouped if group[0].acknowledged]
         elif status=="Resolved history": rows=[(a,[a]) for a in alerts if a.resolved]
         elif status=="Sensor errors": rows=[group for group in grouped if "SENSOR ERROR" in group[0].title.upper() or "SENSOR_ERROR" in group[0].detail.upper()]
         else: rows=grouped+[(a,[a]) for a in alerts if a.resolved]
-        if severity!="All severities": rows=[group for group in rows if group[0].severity==severity]
         if query: rows=[group for group in rows if query in (group[0].title+" "+group[0].tank+" "+group[0].detail).casefold()]
         signature=(tuple((a.alert_id,a.title,a.tank,a.severity,a.time,a.detail,a.resolved,a.acknowledged,
-            a.trigger_telemetry_id,a.latest_telemetry_id) for a in alerts),status,severity,query,
+            a.trigger_telemetry_id,a.latest_telemetry_id) for a in alerts),status,query,
             tuple(tuple(a.alert_id for a in group[1]) for group in rows))
         if signature==self._last_table_signature: return
         self._last_table_signature=signature
-        self.table.clearSpans(); self.table.setRowCount(len(rows))
+        self.table.clearSpans(); self.table.setRowCount(len(rows)); self._row_alerts={}
         for index,(incident,members) in enumerate(rows):
-            color=PALETTE["red"] if incident.severity=="Critical" else PALETTE["orange"] if incident.severity=="Warning" else PALETTE["blue"]
-            severity_item=QTableWidgetItem(incident.severity.upper()); severity_item.setForeground(QColor(color)); severity_item.setToolTip(incident.severity); self.table.setItem(index,0,severity_item)
             title=humanize_alert_type(incident.title)+(f"  ·  {len(members)} matching records" if len(members)>1 else "")
-            incident_item=QTableWidgetItem(title); incident_item.setToolTip(humanize_alert_description(incident.detail)); self.table.setItem(index,1,incident_item)
-            device=re.search(r"(?:Device\s+|\bfrom\s+)([\w.-]+)\s+(?:reported|since)",incident.detail,re.IGNORECASE)
-            tank_item=QTableWidgetItem(incident.tank+(f"  ·  {device.group(1)}" if device else "")); tank_item.setToolTip(incident.detail); self.table.setItem(index,2,tank_item)
-            self.table.setItem(index,3,QTableWidgetItem(incident.time))
-            state="Resolved" if incident.resolved else "Acknowledged" if incident.acknowledged else "New"
-            state_item=QTableWidgetItem(state); state_item.setForeground(QColor(PALETTE["muted"] if incident.resolved else PALETTE["green"] if incident.acknowledged else color)); self.table.setItem(index,4,state_item)
+            incident_item=QTableWidgetItem(title); incident_item.setToolTip("Double-click to inspect the stored alert telemetry."); self.table.setItem(index,0,incident_item)
+            response_text,response_tooltip=self._response_summary(incident)
+            response_item=QTableWidgetItem(response_text); response_item.setToolTip(response_tooltip); self.table.setItem(index,1,response_item)
+            self.table.setItem(index,2,QTableWidgetItem(incident.time))
+            state="Resolved" if incident.resolved else "Active"
+            state_item=QTableWidgetItem(state); state_item.setForeground(QColor(PALETTE["muted"] if incident.resolved else PALETTE["green"])); self.table.setItem(index,3,state_item)
             actions=QWidget(); actions_layout=QHBoxLayout(actions); actions_layout.setContentsMargins(4,4,4,4); actions_layout.setSpacing(4)
-            details=QPushButton("Details"); details.setFixedWidth(58); details.clicked.connect(lambda checked=False,a=incident:self.show_details(a)); actions_layout.addWidget(details)
             if not incident.resolved:
-                if not incident.acknowledged and self.acknowledgement_supported:
-                    acknowledge=QPushButton("Acknowledge"); acknowledge.setFixedWidth(78); acknowledge.clicked.connect(lambda checked=False,items=list(members):self.acknowledge_group(items)); actions_layout.addWidget(acknowledge)
-                resolve=QPushButton("Resolve"); resolve.setFixedWidth(58); resolve.setObjectName("primary"); resolve.clicked.connect(lambda checked=False,items=list(members):self.resolve_group(items)); actions_layout.addWidget(resolve)
-            self.table.setCellWidget(index,5,actions); self.table.setRowHeight(index,52)
+                resolve=QPushButton("Resolve"); resolve.setFixedWidth(82); resolve.setObjectName("primary"); resolve.clicked.connect(lambda checked=False,items=list(members):self.resolve_group(items)); actions_layout.addWidget(resolve)
+            self.table.setCellWidget(index,4,actions); self.table.setRowHeight(index,72); self._row_alerts[index]=incident
         if not rows:
-            self.table.setRowCount(1); empty=QTableWidgetItem("No incidents match these filters."); empty.setForeground(QColor(PALETTE["muted"])); self.table.setItem(0,0,empty); self.table.setSpan(0,0,1,6); self.table.setRowHeight(0,64)
+            self.table.setRowCount(1); empty=QTableWidgetItem("No incidents match these filters."); empty.setForeground(QColor(PALETTE["muted"])); self.table.setItem(0,0,empty); self.table.setSpan(0,0,1,5); self.table.setRowHeight(0,64)
+
+    @staticmethod
+    def _response_summary(alert):
+        payload=alert.latest_payload or alert.trigger_payload
+        if not payload:
+            return "ESP32 response unavailable for this historical alert", "No linked telemetry payload is stored for this alert."
+        device=payload.get("deviceId") or alert.device_id or "Unavailable"
+        distance=payload.get("distanceCm")
+        level=payload.get("levelPercentage")
+        samples=payload.get("validSamples")
+        status=str(payload.get("status") or "Unavailable").strip().upper()
+        distance_text=f"{float(distance):.1f} cm" if distance is not None else "Unavailable"
+        level_text=f"{float(level):.1f}%" if level is not None else "Unavailable"
+        response=f"{device} · {status}\nDistance: {distance_text}   Level: {level_text}   Samples: {samples if samples is not None else 'Unavailable'}"
+        return response,json.dumps(payload,ensure_ascii=False,indent=2,default=str)
+
+    def _open_details_for_row(self,row,_column):
+        alert=self._row_alerts.get(row)
+        if alert is not None: self.show_details(alert)
 
     def show_details(self,alert):
         AlertDetailsDialog(alert,self).exec()
