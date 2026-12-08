@@ -9,10 +9,12 @@ SWIMS is a final-year object-oriented programming project. It uses PostgreSQL fo
 - Dashboard with community, tank, water-level, and alert summaries
 - Community and tank management with add, edit, delete, search, and filtering
 - Sensor, transaction, equipment, valve, maintenance, and technician record management
-- Alert messages with severity and resolve actions
+- Alert messages with severity, acknowledgement, and resolution actions
+- Incident triage groups duplicate active tank-level records while retaining all historical records
 - PDF and Excel reports for usage, tank status, alerts, and maintenance
 - Light and dark appearance options
 - PostgreSQL persistence and sample-data demo mode
+- Live ESP32 telemetry over USB serial (115200 baud by default)
 
 ## Requirements
 
@@ -38,6 +40,8 @@ py main.py
 
 If no database settings are found, the app starts with **DEMO DATA**. Changes in demo mode are kept in memory and are lost when the application closes.
 
+For deployments, set `SWIMS_MODE=production` so SWIMS refuses to start if PostgreSQL settings are missing. Set `SWIMS_MODE=demo` to explicitly use the in-memory sample repository. If `SWIMS_MODE` is blank or unset, the existing behavior remains: configured PostgreSQL is used, otherwise SWIMS starts in demo mode.
+
 ## PostgreSQL configuration
 
 1. Create a PostgreSQL database, such as `swims`.
@@ -47,9 +51,19 @@ If no database settings are found, the app starts with **DEMO DATA**. Changes in
 
 SWIMS reads `.env` automatically. Environment variables already set in the shell take precedence. Alternatively, configure `SWIMS_DATABASE_URL` with a PostgreSQL connection URL.
 
+`SWIMS_DB_CONNECT_TIMEOUT` limits how long startup waits for PostgreSQL to accept a connection (default: 5 seconds).
+
 `.env` is excluded from Git. Do not commit database passwords, connection URLs containing passwords, or production credentials.
 
-SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. If the `maintenance.status` column is missing, the app adds it for the assignment's maintenance workflow.
+SWIMS connects to the existing tables `communities`, `water_tanks`, `sensors`, `sensor_readings`, `valves`, `water_transactions`, `equipment`, `maintenance`, `technicians`, and `alerts`. At startup it checks that the expected schema is present. SWIMS does not create or modify database tables or columns; any schema migration must be reviewed and applied separately. The verified table columns and relationships are documented in [the database schema map](docs/database-schema.md).
+
+ESP32 persistence and alert history use the manually reviewed migrations for the deployed schema. Migration 002 adds the retry idempotency key and acknowledgement fields. Migration 003 links telemetry alerts to their original and most recent `sensor_telemetry` records and adds resolution timestamps. Review the live schema and take a backup before applying migrations. Each valid serial message is written to `sensor_telemetry`; numeric `cm` and `%` readings are sampled according to `SWIMS_TELEMETRY_STORAGE_INTERVAL_SECONDS` (default `5`), with status changes saved immediately. See [the telemetry migration notes](docs/telemetry-migration.md) before applying migration 001, whose historical `device_code` layout does not match every deployment.
+
+## ESP32 serial connection
+
+Install dependencies with `py -m pip install -r requirements.txt`, then set `SWIMS_SERIAL_PORT` and `SWIMS_SERIAL_BAUD` in `.env` if the device does not use `COM6` and `115200`. `SWIMS_DEVICE_STALE_SECONDS` configures the stale threshold (default: 60 seconds). `SWIMS_LOW_WATER_RECOVERY_PERCENT` keeps an active low-water warning in place until the reading recovers above the configured percentage (default: 40%). Register the device code in **Sensors** and link it to the tank it measures. The device sends newline-delimited JSON telemetry. The status indicator distinguishes an open listener, recent device messages, successful database saves, stale readings, and serial errors. Telemetry retry requires migration 002; stale alerts require the sensor relationship in the deployed telemetry schema.
+
+Windows grants a serial port to one program at a time. Close Arduino Serial Monitor and any other serial terminal before starting SWIMS. SWIMS keeps the port open while its background reader is active, so close SWIMS before running a standalone `py -c "import serial; ..."` diagnostic. If opening the port returns **Access is denied**, another program still has it open; close that program and reconnect. The port can be listed while it is in use, so seeing `COM6` in `list_ports` does not mean it is available to open.
 
 ## Sign-in
 
@@ -91,7 +105,7 @@ LICENSE          MIT license for this project
 
 ## Current scope
 
-Sensor readings are managed as application records. SWIMS does not currently receive live messages from an ESP32 or other IoT device. Dashboard usage charts are illustrative. Production use would need secure user authentication, authorization, audit logging, and a live sensor-ingestion service.
+SWIMS currently receives ESP32 telemetry over USB serial and stores readings when PostgreSQL is configured. The dashboard usage graph groups recorded `USAGE` transactions for today (PostgreSQL uses its `CURRENT_DATE`) and shows an empty state when there are no records. No Wi-Fi transport or ESP32 firmware is included in this repository. A Wi-Fi transport must wait until the device protocol and firmware are available for compatibility review. Production use would need secure user authentication, authorization, and audit logging.
 
 ## Contributing
 
